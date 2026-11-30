@@ -1,26 +1,45 @@
-// The sketch uses 1183032 bytes (90%) of program storage space. The maximum is 1310720 bytes.
+// DIY Modified Reflow Hot Plate, built on the HotplateCore library.
+//
+// The heater, thermocouple, safety checks, PID, autotune, profiles, buzzer and the
+// pid/ff/autotune/upload/stop serial commands all live in HotplateCore
+// (https://github.com/loic-daigle/HotplateCore). This sketch keeps what is specific to
+// this board: pins, screens, buttons, menu, settings and Wi-Fi.
+// Changing the library changes every board that uses it: see its CHANGELOG.md.
+// Build steps and the full list of libraries are in the README at the repo root.
+//
+// DISPLAY SETUP: TFT_eSPI picks its display config globally, for every sketch.
+// Copy Code/TFT_eSPI_Setup/Setup_HotPlate_ST7789_S3.h into
+// Documents/Arduino/libraries/TFT_eSPI/User_Setups/, then make
+// TFT_eSPI/User_Setup_Select.h include <User_Setups/Setup_HotPlate_ST7789_S3.h>
+// (ESP32-S3 + ST7789 172x320).
+// The OpenHotplate board uses Setup_HotPlate_ST7735.h instead. With the wrong one the
+// sketch still compiles, but the screen stays blank.
 
-#include <OpenMenuOS.h> // Include the OpenMenuOS library
+#include <OpenMenuOS.h>
 #include "images.h"
+#include "font_nunito_temp.h"
+#include "font_nunito_menu.h"
+#include "font_nunito_large.h" // 24 px menu / 20 px text, sized for this 320x172 display
+#include "menu_icons_32.h"    // Smooth 32x32 menu icons for this display
 #include <ArduinoJson.h>
 #include <Preferences.h>
 #include <WiFi.h>
-#include <ESPmDNS.h>
-#include <WiFiUdp.h>
-#include <ArduinoOTA.h>
 #include <HTTPClient.h>
 #include <HTTPUpdate.h>
 #include <WiFiClientSecure.h>
-#include <FastLED.h>
-#include <numeric>
-#include <vector>
-#include <cmath>
-#include <Wire.h>
-#include <Adafruit_MAX31855.h>
+#include <ArduinoOTA.h>
+#include <HotplateCore.h>
+
+// -------------------- Board pins --------------------
+const int HEATER_PIN = 8;       // SSR net: gate of Q1, HIGH = heater on
+const int THERMO_CLK = 18;      // MAXSCK, separate from the display's SCK on IO36
+const int THERMO_CS = 13;       // MAXCS
+const int THERMO_DO = 37;       // MISO
+const int BUZZER_PIN = 7;
+const int BUZZER_TONE_HZ = 4500; // BUZZER1 (passive) is loudest here: measured on this board (rated 4 kHz)
 
 // Create an instance of the OpenMenuOS class with button and display pins
-OpenMenuOS menu(19, -1, 2); // btn_up, btn_down, btn_sel
-// OpenMenuOS menu(19, -1, 2); // btn_up, btn_down, btn_sel
+OpenMenuOS menu(6, 4, 5); // btn_up, btn_down, btn_sel
 
 MenuScreen mainMenu("Main Menu");
 CustomScreen reflowScreen;
@@ -29,1384 +48,1226 @@ CustomScreen profilesScreen;
 MenuScreen profilesMenu("Profile Menu");
 CustomScreen calibrationScreen;
 
+HotplateCore hotplate;
+
 WiFiClient client;
 HTTPClient http;
-Preferences prefs;
-
-// Define the pins for the MAX31855
-int thermoCLK = 14; // Clock pin
-int thermoCS = 13;  // Chip Select pin
-int thermoDO = 15;  // Data Out pin
-
-// Create the MAX31855 object
-Adafruit_MAX31855 thermocouple(thermoCLK, thermoCS, thermoDO);
-
-// Rectangle dimensions
-int profile_selection_Y = 0;
-int profile_selection_X = 0;
-const uint16_t rect_width = 155; // Width of the rectangle excluding the 4-pixel space on the right side
-const uint16_t rect_height = 26;
-
-// const int tft_width = 160;
-// const int tft_height = 80;
-const int tft_width = tft.width();
-const int tft_height = tft.height();
-
-// LED and Display Control
-const int led_pin = 33;
-const int buzzer_pin = 27;
-
-int selected_mode = 0;
+Preferences prefs; // This sketch's own settings (Wi-Fi, last profile...). The library has its own.
+bool prefsOk = false;
 
 const float currentVersion = 1.00;
 float availableVersion;
-
-int up_button_clicked = 0;
-int button_select_clicked_reflow = 0;
-
-// Variables for button state tracking in the heat screen
-unsigned long heatButtonPressStartTime = 0;
-bool heatButtonWasPressed = false;
-bool heatLongPressActive = false;
+bool updateAvailable = false;
 
 // WiFi credentials
 String ssid1, password1, ssid2, password2;
+bool wifiRetryNow = true;
+unsigned long lastWifiAttemptMs = 0;
+const unsigned long WIFI_RETRY_MS = 60000;
+bool wifiWasConnected = false;
 
-bool updateAvailable = false;
-const int heatingElementPin = 5; // Hotplate heating element pin
-const int thermistorPin = 34;    // Thermistor pin
-bool heating = false;
-bool heatingStarted = false;
-bool reflowing = false;
-int targetTemp = 0;
-int currentTemp = 0;
+// Upload from the Arduino IDE over Wi-Fi: once the board is on Wi-Fi, it shows up in
+// Tools > Port as a network port named OTA_HOSTNAME. Uploads are only accepted while the
+// heater is idle. The IDE asks for OTA_PASSWORD: change it ("" = no password, anyone on
+// the network could then flash this board).
+const char *OTA_HOSTNAME = "diy-hotplate";
+const char *OTA_PASSWORD = "hotplate";
+bool otaStarted = false;
+
+SettingsScreen *settingsScreen = nullptr;
+
+// Button state for click / hold-to-repeat
+struct HeatButton
+{
+  unsigned long pressStart = 0;
+  unsigned long lastRepeat = 0;
+  bool wasPressed = false;
+  bool longPressActive = false;
+};
+HeatButton heatUpButton;
+HeatButton heatDownButton;
+int up_button_clicked = 0;
+
+const int HOT_WARNING_TEMP = 50; // Main menu shows a HOT badge above this
+
+int heatSetpoint = 100; // Manual heat target
 int selectedReflowProfile = 0;
-int last_profile;
+int last_profile = 0;
 
-// Constants for reflow profiles are defined with the profile struct section below
+// The press that aborts an autotune shouldn't also start something
+unsigned long autotuneAbortMs = 0;
 
-unsigned long previousMillisTemperature = 0;
-#define temperatureInterval 1000
-
-const int MAXPOSSIBLETEMP = 300; // Max temp is 300°C
-
-const int MINIMUMINPUTVOLTAGE = 12; // Minimum input voltage is 12v
-
-// Timing Constants
-unsigned long previousMillis = 0;     // Variable to store the time in milliseconds of the last execution
-const unsigned long interval = 60000; // 60 seconds (in milliseconds)
-
-const int numSteps = 20;
-
-const int maxPwmValue = 255;
-// LED Configuration
-#define NUM_LEDS 6
-CRGB leds[NUM_LEDS];
-
-// -------------------- UYue 946-1010 control tuning (PID + SSR time-proportional) --------------------
-// PID gains tuned conservatively for a large thermal mass preheater + zero-cross SSR
-double Kp = 5.0;  // Proportional gain
-double Ki = 0.03; // Integral gain (per second)
-double Kd = 20.0; // Derivative gain
-
-// Time-proportional control window for SSR (in milliseconds)
-const unsigned long pidWindowSizeMs = 1000; // 1s window is gentle on AC SSRs
-
-// PID state
-double pidIntegral = 0.0;
-double pidLastError = 0.0;
-unsigned long pidLastTime = 0;
-unsigned long pidWindowStart = 0;
-
-// Forward declarations
-void heaterWrite(bool on);
-void resetPid();
-void updateHeaterControl(float targetCelsius);
-void resetReflowState();
-
-// Reflow state
-int reflowStep = 0;
-unsigned long reflowStepStart = 0;
-
-struct ReflowProfile
+// Short message shown on the status line of the Reflow/Heat screens
+String statusMessage;
+unsigned long statusUntilMs = 0;
+// -------------------- Calibration screen (autotune wizard) --------------------
+enum CalPage
 {
-  const char *name;
-  int steps[10][2]; // [time, temp] for all profile points (Preheat, Soak, Reflow, Cooldown, etc.)
+  CalIntro,
+  CalPrep,
+  CalChoose,
+  CalRunning,
+  CalResult
 };
+CalPage calPage = CalIntro;
+int calSetpoint = 150;
+HeatButton calUpButton;
+HeatButton calDownButton;
+String calError;
+unsigned long calErrorUntilMs = 0;
 
-const int reflowProfileCount = 3;
-const int profileSteps = 10;
-const int ReflowprofileSize = profileSteps;
+// The custom screens are laid out on a 160x80 grid and drawn at twice that size on
+// the 320x172 panel. The 12 spare rows are split above and below the layout.
+const int UI_SCALE = 2;
+const int UI_Y_OFFSET = 6;
+const int UI_TEMP_X = 21 * UI_SCALE; // Leaves room for two 3-digit temperatures on the Heat screen
 
-ReflowProfile profiles[reflowProfileCount] = {
-    {"Sn42Bi57Ag1",
-     {{0, 25}, {30, 50}, {60, 80}, {90, 110}, {120, 125}, {150, 145}, {180, 180}, {210, 165}, {240, 95}, {270, 25}}},
-    {"Test 1",
-     {{0, 25}, {30, 60}, {60, 100}, {90, 120}, {120, 130}, {150, 150}, {180, 180}, {210, 170}, {240, 100}, {270, 25}}},
-    {"Test 2",
-     {{0, 25}, {30, 40}, {60, 70}, {90, 100}, {120, 110}, {150, 120}, {180, 130}, {210, 140}, {240, 150}, {270, 160}}}};
-int selectedItem_profile;
+// The large temperature digits are rendered into this sprite, then copied at UI_SCALE
+TFT_eSprite tempTextSprite(&tft);
+bool tempFontLoaded = false;
+int tempSpriteWidth = 0;
+int tempSpriteHeight = 0;
 
-// -------------------- Profile analysis and phase detection --------------------
-enum ProfilePhase
+// Keep every type above this point: the Arduino IDE inserts its generated
+// function prototypes just before the first function in the sketch.
+static inline int uiX(int x) { return x * UI_SCALE; }
+static inline int uiY(int y) { return y * UI_SCALE + UI_Y_OFFSET; }
+
+bool recentlyAborted() { return millis() - autotuneAbortMs < 1500; }
+
+// -------------------- Messages from the library --------------------
+void setStatus(const String &message, unsigned long durationMs)
 {
-  PreheatPhase,
-  SoakPhase,
-  ReflowPhase,
-  CooldownPhase,
-  DonePhase
-};
-
-struct ProfileAnalysis
-{
-  int soakStartTime = 0; // seconds
-  int soakEndTime = 0;   // seconds
-  int peakTime = 0;      // seconds at max temperature
-  int endTime = 0;       // seconds at last step
-  bool hasSoak = false;
-  bool computed = false;
-};
-
-ProfileAnalysis profileAnalysis[reflowProfileCount];
-
-// Heuristics for detecting soak plateau in steps
-const float soakSlopeThreshold = 0.05f; // degC per second considered "flat" (~3 C/min)
-const int minSoakDuration = 30;         // minimum plateau duration in seconds to count as soak
-
-static inline int stepTime(int profileIdx, int i) { return profiles[profileIdx].steps[i][0]; }
-static inline int stepTemp(int profileIdx, int i) { return profiles[profileIdx].steps[i][1]; }
-
-void analyzeProfile(int profileIdx)
-{
-  ProfileAnalysis &pa = profileAnalysis[profileIdx];
-  if (pa.computed)
-    return;
-
-  // Determine peak (max temp) and end time
-  int maxIdx = 0;
-  int maxT = stepTemp(profileIdx, 0);
-  for (int i = 1; i < profileSteps; i++)
-  {
-    int t = stepTemp(profileIdx, i);
-    if (t > maxT)
-    {
-      maxT = t;
-      maxIdx = i;
-    }
-  }
-  pa.peakTime = stepTime(profileIdx, maxIdx);
-  pa.endTime = stepTime(profileIdx, profileSteps - 1);
-
-  // Find a plateau (soak) region before the peak
-  int plateauStartTime = -1;
-  int plateauAccum = 0;
-  for (int i = 0; i < maxIdx; i++)
-  {
-    int t0 = stepTime(profileIdx, i);
-    int t1 = stepTime(profileIdx, i + 1);
-    int dt = max(1, t1 - t0);
-    float slope = float(stepTemp(profileIdx, i + 1) - stepTemp(profileIdx, i)) / float(dt);
-    bool flat = fabs(slope) <= soakSlopeThreshold;
-    if (flat)
-    {
-      if (plateauStartTime < 0)
-        plateauStartTime = t0;
-      plateauAccum += dt;
-    }
-    else
-    {
-      if (plateauStartTime >= 0 && plateauAccum >= minSoakDuration)
-      {
-        pa.hasSoak = true;
-        pa.soakStartTime = plateauStartTime;
-        pa.soakEndTime = plateauStartTime + plateauAccum;
-        break; // take the first valid soak region
-      }
-      plateauStartTime = -1;
-      plateauAccum = 0;
-    }
-  }
-  // Handle plateau reaching exactly to the segment before peak
-  if (!pa.hasSoak && plateauStartTime >= 0 && plateauAccum >= minSoakDuration)
-  {
-    pa.hasSoak = true;
-    pa.soakStartTime = plateauStartTime;
-    pa.soakEndTime = plateauStartTime + plateauAccum;
-  }
-
-  pa.computed = true;
+  statusMessage = message;
+  statusUntilMs = millis() + durationMs;
 }
 
-int interpolateTargetTemp(int profileIdx, int elapsedSec)
+// The library already beeps; this only decides what the screens show.
+// After the popup, the status line and HOT badge keep showing the fault.
+void onHotplateEvent(HotplateEvent event, const char *text)
 {
-  // Clamp before first and after last
-  if (elapsedSec <= stepTime(profileIdx, 0))
-    return stepTemp(profileIdx, 0);
-  if (elapsedSec >= stepTime(profileIdx, profileSteps - 1))
-    return stepTemp(profileIdx, profileSteps - 1);
-
-  for (int i = 0; i < profileSteps - 1; i++)
+  switch (event)
   {
-    int t0 = stepTime(profileIdx, i);
-    int t1 = stepTime(profileIdx, i + 1);
-    if (elapsedSec >= t0 && elapsedSec <= t1)
-    {
-      int y0 = stepTemp(profileIdx, i);
-      int y1 = stepTemp(profileIdx, i + 1);
-      int dt = max(1, t1 - t0);
-      float alpha = float(elapsedSec - t0) / float(dt);
-      return int(roundf(y0 + alpha * (y1 - y0)));
-    }
+  case HotplateEvent::Fault:
+    PopupManager::showError(text, "Heater fault");
+    break;
+  case HotplateEvent::Done:
+    setStatus("Done", 10000);
+    break;
+  case HotplateEvent::Message:
+    setStatus(text, 5000);
+    break;
+  case HotplateEvent::AutotuneDone:
+    setStatus("Autotune done", 10000);
+    break;
+  case HotplateEvent::AutotuneFailed:
+    setStatus("Autotune failed", 10000);
+    break;
+  case HotplateEvent::AutotuneAborted:
+    setStatus("Autotune aborted", 3000);
+    break;
+  default:
+    break;
   }
-  return stepTemp(profileIdx, profileSteps - 1); // fallback
 }
 
-ProfilePhase getProfilePhase(int profileIdx, int elapsedSec)
-{
-  analyzeProfile(profileIdx);
-  const ProfileAnalysis &pa = profileAnalysis[profileIdx];
-  if (elapsedSec >= pa.endTime)
-    return DonePhase;
-  if (pa.hasSoak && elapsedSec < pa.soakStartTime)
-    return PreheatPhase;
-  if (pa.hasSoak && elapsedSec < pa.soakEndTime)
-    return SoakPhase;
-  if (elapsedSec < pa.peakTime)
-    return ReflowPhase; // ramp to peak
-  return CooldownPhase;
-}
-
-int getCurrentStepIndex(int profileIdx, int elapsedSec)
-{
-  if (elapsedSec < stepTime(profileIdx, 0))
-    return 0;
-  for (int i = 0; i < profileSteps - 1; i++)
-  {
-    int t0 = stepTime(profileIdx, i);
-    int t1 = stepTime(profileIdx, i + 1);
-    if (elapsedSec >= t0 && elapsedSec < t1)
-      return i;
-  }
-  return profileSteps - 2; // last segment
-}
-
-// Helper function to parse "key:value" input
-bool parseKeyValuePair(const String &input, char separator, String &key, String &value)
-{
-  int separatorIndex = input.indexOf(separator);
-  if (separatorIndex == -1)
-    return false;
-
-  key = input.substring(0, separatorIndex);
-  value = input.substring(separatorIndex + 1);
-  return true;
-}
-
-// Function to handle WiFi setup commands
+// -------------------- Serial --------------------
+// Handle WiFi setup commands
 void handleWiFiCommand(const String &command)
 {
-  String ssid, password;
-  if (parseKeyValuePair(command, ':', ssid, password))
+  int colon = command.indexOf(':');
+  int comma = command.indexOf(',');
+  if (colon < 0 || comma < colon)
   {
-    if (ssid.startsWith("wifi1"))
+    Serial.println("Invalid format. Use 'wifi1:ssid,password' or 'wifi2:ssid,password'");
+    return;
+  }
+  String which = command.substring(0, colon);
+  String ssid = command.substring(colon + 1, comma);
+  String password = command.substring(comma + 1);
+
+  if (which == "wifi1")
+  {
+    ssid1 = ssid;
+    password1 = password;
+    Serial.println("Saved Wi-Fi network 1: " + ssid1 + " (password saved)");
+    if (prefsOk)
     {
-      if (parseKeyValuePair(password, ',', ssid1, password1))
-      {
-        Serial.println("SSID 1: " + ssid1);
-        Serial.println("Password 1: " + password1);
-        prefs.putString("ssid1", ssid1);
-        prefs.putString("password1", password1);
-        connectToWiFi();
-      }
-      else
-      {
-        Serial.println("Invalid format. Use 'wifi1:ssid1,password1'");
-      }
+      prefs.putString("ssid1", ssid1);
+      prefs.putString("password1", password1);
     }
-    else if (ssid.startsWith("wifi2"))
+  }
+  else if (which == "wifi2")
+  {
+    ssid2 = ssid;
+    password2 = password;
+    Serial.println("Saved Wi-Fi network 2: " + ssid2 + " (password saved)");
+    if (prefsOk)
     {
-      if (parseKeyValuePair(password, ',', ssid2, password2))
-      {
-        Serial.println("SSID 2: " + ssid2);
-        Serial.println("Password 2: " + password2);
-        prefs.putString("ssid2", ssid2);
-        prefs.putString("password2", password2);
-        connectToWiFi();
-      }
-      else
-      {
-        Serial.println("Invalid format. Use 'wifi2:ssid2,password2'");
-      }
-    }
-    else
-    {
-      Serial.println("Invalid command. Available commands: 'wifi1:ssid1,password1', 'wifi2:ssid2,password2'");
+      prefs.putString("ssid2", ssid2);
+      prefs.putString("password2", password2);
     }
   }
   else
   {
-    Serial.println("Invalid format. Use 'wifi1:ssid1,password1' or 'wifi2:ssid2,password2'");
+    Serial.println("Invalid format. Use 'wifi1:ssid,password' or 'wifi2:ssid,password'");
+    return;
+  }
+  wifiRetryNow = true; // connectToWiFi() tries right away
+}
+
+void printHelp()
+{
+  hotplate.printHelp();
+  Serial.println("Board commands:");
+  Serial.println("  wifi1:ssid,password   wifi2:ssid,password");
+}
+
+// Collects characters without blocking; a command runs when its newline arrives.
+// Commands need a newline at the end (Serial Monitor: "Newline" or "Both NL & CR").
+void checkSerial()
+{
+  static String line;
+  while (Serial.available() > 0)
+  {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r')
+    {
+      line.trim();
+      // The library's commands first (pid, ff, autotune, upload, stop, help), then this board's
+      if (line.length() > 0 && !hotplate.handleCommand(line))
+      {
+        if (line.startsWith("wifi"))
+          handleWiFiCommand(line);
+        else
+          printHelp();
+      }
+      line = "";
+    }
+    else if (line.length() < 300)
+    {
+      line += c;
+    }
   }
 }
 
-// Function to upload a reflow profile
-void uploadProfile()
+// -------------------- Wi-Fi and updates --------------------
+// Called from loop(), so nothing here may block: the heater is only controlled in
+// hotplate.update(), and the loop watchdog resets the chip after 5 s.
+
+// Non-blocking: while the "Wifi" setting is on, tries the saved networks (alternating) every minute
+void connectToWiFi()
 {
-  Serial.println("Enter Profile Number (0 to 2):");
-  while (!Serial.available())
-    ; // Wait for input
-  int profileIndex = Serial.parseInt();
-  if (profileIndex < 0 || profileIndex >= reflowProfileCount)
+  if (!settingsScreen->getSettingValue("Wifi"))
   {
-    Serial.println("Invalid Profile Number!");
+    if (WiFi.getMode() != WIFI_OFF)
+    {
+      WiFi.mode(WIFI_OFF);
+      wifiWasConnected = false;
+      Serial.println("Wi-Fi off (setting)");
+    }
     return;
   }
 
-  Serial.println("Enter 10 steps as time-temperature pairs (e.g., 0,25):");
-  for (int i = 0; i < profileSteps; i++)
-  {
-    Serial.println("Step " + String(i + 1) + ":");
-    while (!Serial.available())
-      ; // Wait for input
-    String input = Serial.readStringUntil('\n');
-    input.trim();
-
-    String timeStr, tempStr;
-    if (parseKeyValuePair(input, ',', timeStr, tempStr))
-    {
-      profiles[profileIndex].steps[i][0] = timeStr.toInt();
-      profiles[profileIndex].steps[i][1] = tempStr.toInt();
-    }
-    else
-    {
-      Serial.println("Invalid input. Use format time,temperature.");
-      i--; // Retry the same step
-    }
-  }
-
-  Serial.println("Profile updated successfully!");
-  // Invalidate cached analysis so it recomputes with new steps
-  if (profileIndex >= 0 && profileIndex < reflowProfileCount)
-  {
-    profileAnalysis[profileIndex] = ProfileAnalysis();
-  }
-}
-
-// Main serial command handler
-void checkSerial()
-{
-  if (Serial.available() > 0)
-  {
-    String receivedInput = Serial.readStringUntil('\n');
-    receivedInput.trim();
-
-    if (receivedInput.startsWith("wifi"))
-    {
-      handleWiFiCommand(receivedInput);
-    }
-    else if (receivedInput.equalsIgnoreCase("upload"))
-    {
-      uploadProfile();
-    }
-    else
-    {
-      Serial.println("Unknown command. Available commands: 'wifi1:ssid1,password1', 'wifi2:ssid2,password2', 'upload'");
-    }
-  }
-}
-void connectToWiFi()
-{
-  // if (menu.menu_items_settings_bool[0] == true) {
-  //   unsigned long currentMillis = millis();
-  //   if (currentMillis - previousMillis >= interval) {
-  //     previousMillis = currentMillis;
-  //     if (WiFi.status() != WL_CONNECTED) {
-
-  //       int numNetworks = WiFi.scanNetworks();
-  //       if (numNetworks == 0) {
-  //         Serial.println("No network found.");
-  //         return;
-  //       }
-
-  //       for (int i = 0; i < numNetworks; i++) {
-  //         String ssid = WiFi.SSID(i);
-  //         int rssi = WiFi.RSSI(i);
-
-  //         if (ssid.equals(ssid1)) {
-  //           Serial.println("Connection to the first network...");
-  //           WiFi.begin(ssid1, password1);
-  //           while (WiFi.status() != WL_CONNECTED) {
-  //             delay(1000);
-  //             Serial.print(".");
-  //           }
-
-  //           if (WiFi.status() == WL_CONNECTED) {
-  //             Serial.println("Connected to the first network!");
-  //             return;
-  //           }
-  //         }
-
-  //         if (ssid.equals(ssid2)) {
-  //           Serial.println("Connection to the second network...");
-  //           WiFi.begin(ssid2, password2);
-  //           while (WiFi.status() != WL_CONNECTED) {
-  //             delay(1000);
-  //             Serial.print(".");
-  //           }
-
-  //           if (WiFi.status() == WL_CONNECTED) {
-  //             Serial.println("Connected to the second network!");
-  //             return;
-  //           }
-  //         }
-  //       }
-
-  //       Serial.println("Failed to connect to networks.");
-  //       if (menu.menu_items_settings_bool[1] == true) {  // Change to a real settings item!!!
-  //         connectToStrongestOpenWiFi();
-  //       }
-  //     }
-  //   }
-  // }
-}
-void connectToStrongestOpenWiFi()
-{
-  // Scan for available Wi-Fi networks
-  int numNetworks = WiFi.scanNetworks();
-  Serial.print("Found ");
-  Serial.print(numNetworks);
-  Serial.println(" networks");
-
-  // Find the strongest open network
-  int strongestSignal = -100; // Set a low initial value for signal strength
-  int strongestIndex = -1;
-
-  for (int i = 0; i < numNetworks; ++i)
-  {
-    if (WiFi.encryptionType(i) == WIFI_AUTH_OPEN)
-    {
-      int signal = WiFi.RSSI(i);
-      Serial.print("Network: ");
-      Serial.print(WiFi.SSID(i));
-      Serial.print(" | Signal strength: ");
-      Serial.println(signal);
-
-      if (signal > strongestSignal)
-      {
-        strongestSignal = signal;
-        strongestIndex = i;
-      }
-    }
-  }
-
-  // Connect to the strongest open network if found
-  if (strongestIndex != -1)
-  {
-    Serial.print("Connecting to: ");
-    Serial.println(WiFi.SSID(strongestIndex));
-    WiFi.begin(WiFi.SSID(strongestIndex).c_str());
-
-    while (WiFi.status() != WL_CONNECTED)
-    {
-      delay(100);
-      Serial.print(".");
-    }
-
-    Serial.println("\nConnected to WiFi");
-    Serial.print("IP address: ");
-    Serial.println(WiFi.localIP());
-  }
-  else
-  {
-    Serial.println("No open Wi-Fi networks found");
-  }
-}
-void drawReflowProfile(int mode)
-{
-  // Constants for graph layout
-  const int marginLeft = 7;
-  const int marginTop = 15;
-  const int graphWidth = menu.getTftWidth() - 2 * marginLeft;
-  const int graphHeight = menu.getTftHeight() - marginTop - 11;
-
-  // Find the max time and temperature values
-  int maxTime = 0;
-  int maxTemp = 0;
-
-  for (int i = 0; i < ReflowprofileSize; i++)
-  {
-    maxTime = max(maxTime, profiles[mode].steps[i][0]);
-    maxTemp = max(maxTemp, profiles[mode].steps[i][1]);
-  }
-
-  // Calculate scaling factors
-  float timeScale = static_cast<float>(graphWidth) / maxTime;
-  float tempScale = static_cast<float>(graphHeight) / maxTemp;
-
-  // Draw axes
-  canvas.drawLine(0, marginTop + graphHeight, 160, marginTop + graphHeight, TFT_WHITE);
-
-  // Draw temperature profile
-  for (int i = 0; i < ReflowprofileSize - 1; i++)
-  {
-    int x1 = marginLeft + static_cast<int>(profiles[mode].steps[i][0] * timeScale);
-    int y1 = marginTop + graphHeight - static_cast<int>(profiles[mode].steps[i][1] * tempScale);
-    int x2 = marginLeft + static_cast<int>(profiles[mode].steps[i + 1][0] * timeScale);
-    int y2 = marginTop + graphHeight - static_cast<int>(profiles[mode].steps[i + 1][1] * tempScale);
-
-    canvas.drawLine(x1, y1, x2, y2, TFT_GREEN);
-  }
-
-  // Display temperature values and time labels
-  for (int i = 0; i < ReflowprofileSize; i++)
-  {
-    int x = marginLeft + static_cast<int>(profiles[mode].steps[i][0] * timeScale);
-    int y = marginTop + graphHeight - static_cast<int>(profiles[mode].steps[i][1] * tempScale);
-
-    canvas.drawCircle(x, y, 2, TFT_RED);
-    canvas.setCursor(x - 5, y - 10);
-    canvas.setFreeFont(&TomThumb);
-    canvas.setTextSize(1);
-    canvas.setTextColor(TFT_RED);
-    canvas.print(profiles[mode].steps[i][1]);
-
-    // Display time labels at intervals of 30 seconds
-    if (i == 0 || (profiles[mode].steps[i][0] - profiles[mode].steps[i - 1][0]) >= 30)
-    {
-      canvas.drawLine(x, marginTop - 4 + graphHeight + 2, x, menu.getTftHeight() - 10, TFT_WHITE); // Vertical line for time label
-      if (x > 99)
-      {
-        canvas.setCursor(x - 5, 77);
-      }
-      else
-      {
-        canvas.setCursor(x - 3, 77);
-      }
-      canvas.setTextSize(1);
-      canvas.setTextColor(TFT_WHITE);
-      canvas.print(profiles[mode].steps[i][0]);
-    }
-  }
-}
-void checkForUpdate()
-{
   if (WiFi.status() == WL_CONNECTED)
   {
-    http.begin("https://theyoungmaker.ddns.net/pages/Hotplate/api/hotplate_version.html");
-
-    // Make HTTP GET request
-    int httpResponseCode = http.GET();
-
-    if (httpResponseCode > 0)
+    if (!wifiWasConnected)
     {
-      Serial.print("HTTP Response code: ");
-      Serial.println(httpResponseCode);
+      wifiWasConnected = true;
+      Serial.println("Wi-Fi connected to " + WiFi.SSID() + ", IP " + WiFi.localIP().toString() +
+                     ", gateway " + WiFi.gatewayIP().toString() + ", hostname " + String(WiFi.STA.getHostname()) +
+                     ", MAC " + WiFi.macAddress());
+      if (!otaStarted)
+        setupOta();
+    }
 
-      // Parse JSON data
-      String payload = http.getString(); // Get the response payload as a String
-      Serial.println(payload);
+    static bool updateChecked = false;
+    // The HTTP request blocks for a few seconds, so never while heating
+    if (!updateChecked && !hotplate.isRunning())
+    {
+      updateChecked = true;
+      if (settingsScreen->getSettingValue("Auto Update"))
+        checkForUpdate();
+    }
+    return;
+  }
 
-      StaticJsonDocument<48> doc;
-      DeserializationError error = deserializeJson(doc, payload);
+  if (wifiWasConnected)
+  {
+    wifiWasConnected = false;
+    Serial.println("Wi-Fi disconnected, will retry");
+  }
 
-      if (error)
-      {
-        Serial.print("deserializeJson() failed: ");
-        Serial.println(error.c_str());
-        return;
-      }
+  if (!wifiRetryNow && millis() - lastWifiAttemptMs < WIFI_RETRY_MS)
+    return;
+  wifiRetryNow = false;
+  lastWifiAttemptMs = millis();
 
+  static bool useFirst = true;
+  const String &ssid = useFirst ? ssid1 : ssid2;
+  const String &password = useFirst ? password1 : password2;
+  useFirst = !useFirst;
+  if (ssid.length() == 0)
+    return;
+
+  Serial.println("Connecting to " + ssid + "...");
+  // The name the router and the Arduino IDE see. WiFi.setHostname() is only applied when
+  // Wi-Fi turns on, so it's also set on the interface itself in case it was already on.
+  WiFi.setHostname(OTA_HOSTNAME);
+  WiFi.mode(WIFI_STA);
+  WiFi.STA.setHostname(OTA_HOSTNAME);
+  WiFi.begin(ssid.c_str(), password.c_str());
+}
+
+// Full-screen progress while an OTA upload runs (the menu isn't drawn during it)
+void drawOtaScreen(int percent)
+{
+  canvas.fillSprite(TFT_BLACK);
+  canvas.setTextDatum(TL_DATUM);
+  canvas.setTextSize(1);
+  canvas.setFreeFont(&Nunito_Menu_L_Bold);
+  canvas.setTextColor(0xfa60);
+  canvas.drawString("Updating firmware", 10, 24);
+  canvas.setFreeFont(&Nunito_Body_M);
+  canvas.setTextColor(TFT_WHITE);
+  canvas.drawString("Heater off. Don't unplug.", 10, 56);
+  canvas.drawString(String(percent) + "%", 10, 88);
+  drawProgressBar(percent / 100.0f);
+  canvas.pushSprite(0, 0);
+}
+
+// Upload from the Arduino IDE over Wi-Fi. Started once, the first time Wi-Fi connects.
+void setupOta()
+{
+  ArduinoOTA.setHostname(OTA_HOSTNAME);
+  if (strlen(OTA_PASSWORD) > 0)
+    ArduinoOTA.setPassword(OTA_PASSWORD);
+
+  ArduinoOTA.onStart([]()
+                     {
+    hotplate.stop();  // Heater off for the whole upload
+    disableLoopWDT(); // handle() blocks until the upload is done
+    Serial.println("OTA update starting, heater off");
+    drawOtaScreen(0); });
+  ArduinoOTA.onProgress([](unsigned int done, unsigned int total)
+                        {
+    static int lastPercent = -1;
+    int percent = total > 0 ? (int)((uint64_t)done * 100 / total) : 0;
+    if (percent != lastPercent)
+    {
+      lastPercent = percent;
+      drawOtaScreen(percent);
+    } });
+  ArduinoOTA.onEnd([]()
+                   {
+    Serial.println("OTA update done, restarting");
+    drawOtaScreen(100); });
+  ArduinoOTA.onError([](ota_error_t error)
+                     {
+    Serial.printf("OTA update failed (error %u), still running the old firmware\n", error);
+    enableLoopWDT();
+    PopupManager::showError("Firmware update failed", "Update"); });
+
+  ArduinoOTA.begin();
+  otaStarted = true;
+  Serial.println("OTA ready: upload from the Arduino IDE to network port '" + String(OTA_HOSTNAME) + "'");
+}
+
+// Blocks for up to a few seconds. Only called while the heater is idle, with the
+// loop watchdog paused so a slow server can't reset the chip.
+void checkForUpdate()
+{
+  if (WiFi.status() != WL_CONNECTED || hotplate.isRunning())
+    return;
+
+  disableLoopWDT();
+  http.setConnectTimeout(4000);
+  http.setTimeout(4000);
+  http.begin("https://theyoungmaker.ddns.net/pages/Hotplate/api/hotplate_version.html");
+
+  int httpResponseCode = http.GET();
+  if (httpResponseCode > 0)
+  {
+    Serial.print("HTTP Response code: ");
+    Serial.println(httpResponseCode);
+
+    String payload = http.getString();
+    Serial.println(payload);
+
+    StaticJsonDocument<48> doc;
+    DeserializationError error = deserializeJson(doc, payload);
+    if (error)
+    {
+      Serial.print("deserializeJson() failed: ");
+      Serial.println(error.c_str());
+    }
+    else
+    {
       availableVersion = doc["version"].as<float>();
       Serial.print("Current Version: ");
       Serial.println(currentVersion);
       Serial.print("Available Version: ");
       Serial.println(availableVersion);
     }
-    else
-    {
-      Serial.print("HTTP Request failed: ");
-      Serial.println(httpResponseCode);
-    }
-
-    http.end(); // Close connection
-    if (availableVersion > currentVersion)
-    {
-      updateAvailable = true;
-    }
-    if (updateAvailable)
-    {
-      tft.fillScreen(TFT_BLACK);
-      // tft.drawRGBBitmap(0, 0, (uint16_t*)Update_available, 160, 80);
-
-      delay(7000);
-      update();
-    }
-  }
-}
-void update()
-{
-  // if (menu.menu_items_settings_bool[5]) {
-  //   tft.fillScreen(TFT_BLACK);
-  //   tft.setFreeFont(&FreeMonoBold9pt7b);
-  //   tft.setTextSize(1);
-  //   tft.setTextColor(TFT_GREEN);
-  //   tft.setCursor(22, 42);
-  //   tft.print("Updating...");
-
-  //   httpUpdate.rebootOnUpdate(false);
-
-  //   Serial.println(F("Update start now!"));
-
-  //   // t_httpUpdate_return ret = ESPhttpUpdate.update(client, "http://192.168.1.125:3000/firmware/httpUpdateNew.bin");
-  //   // Or:
-  //   t_httpUpdate_return ret = httpUpdate.update(client, "192.168.0.118", 5500, "/Hotplate.ino.bin");
-
-  //   switch (ret) {
-  //     case HTTP_UPDATE_FAILED:
-  //       Serial.printf("HTTP_UPDATE_FAILED Error (%d): %s\n", httpUpdate.getLastError(), httpUpdate.getLastErrorString().c_str());
-  //       tft.fillScreen(TFT_BLACK);
-  //       tft.setTextColor(TFT_RED);
-  //       tft.setCursor(8, 42);
-  //       tft.print("Update Failed");
-  //       delay(4000);
-  //       break;
-
-  //     case HTTP_UPDATE_NO_UPDATES:
-  //       Serial.println("HTTP_UPDATE_NO_UPDATES");
-  //       break;
-
-  //     case HTTP_UPDATE_OK:
-  //       Serial.println("HTTP_UPDATE_OK");
-  //       tft.fillScreen(TFT_BLACK);
-  //       tft.setTextColor(TFT_GREEN);
-  //       tft.setCursor(38, 42);
-  //       tft.print("Updated!");
-  //       delay(1000);  // Wait a second and restart
-  //       ESP.restart();
-  //       break;
-  //   }
-  // }
-}
-void checkTemperature()
-{
-  // //Only to temporarily test feature using temp
-  // if (heating) {
-  //   currentTemp += random(1, 3);
-  // } else if (!heating && currentTemp > 0) {
-
-  //   currentTemp -= 1;
-  // }
-
-  // Serial.println("Checking temp...");
-  // int temp = analogRead(thermistorPin);
-  // Serial.print("Temperature is:");
-  // Serial.print(temp);
-
-  // int ThermistorPin = 34;  // Pin connected to the thermistor
-  // double adcMax = 4095.0;  // Maximum value of the ADC (analog-to-digital converter)
-  // double Vs = 3.3;         // Supply voltage
-
-  // double R1 = 10000.0;   // Voltage divider resistor value
-  // double Beta = 3478.0;  // Beta value of the thermistor
-  // double To = 298.15;    // Temperature in Kelvin for 25 degrees Celsius
-  // double Ro = 10500.0;   // Resistance of the thermistor at 25 degrees Celsius
-
-  // // Variables for calculations
-  // double Vout, Rt = 0;
-  // double T, Tc, Tf = 0;
-  // double totalTemperature = 0;  // Accumulator for summing up temperature readings
-
-  // // Read the temperature three times and calculate the average
-  // for (int i = 0; i < 3; i++) {
-  //   // Read analog input and convert it to voltage
-  //   Vout = analogRead(ThermistorPin) * Vs / adcMax;
-
-  //   // Calculate resistance of the thermistor
-  //   Rt = R1 * Vout / (Vs - Vout);
-
-  //   // Calculate temperature using the Steinhart-Hart equation
-  //   T = 1 / (1 / To + log(Rt / Ro) / Beta);  // Temperature in Kelvin
-
-  //   // Convert temperature to Celsius
-  //   Tc = T - 273.15;  // Celsius
-
-  //   // Check if temperature is below 0 Celsius
-  //   if (Tc <= 0) {
-  //     // Re-read the temperature if it's below or equal to 0 Celsius
-  //     Vout = analogRead(ThermistorPin) * Vs / adcMax;
-  //     Rt = R1 * Vout / (Vs - Vout);
-  //     T = 1 / (1 / To + log(Rt / Ro) / Beta);  // Temperature in Kelvin
-  //     Tc = T - 273.15;                         // Celsius
-  //   } else {
-  //     // Add current temperature reading to the accumulator
-  //     totalTemperature += Tc;
-  //   }
-  // }
-
-  // // Calculate the average temperature over the three readings
-  // currentTemp = totalTemperature / 3;
-
-  // // Print the temperature
-  // Serial.print("Temperature: ");
-  // Serial.println(Tc);
-  // Serial.println(" °C");
-
-  // Read the temperature from the thermocouple
-  currentTemp = thermocouple.readCelsius();
-  Serial.print("Internal Temp:");
-  Serial.println(thermocouple.readInternal());
-  // Check for errors
-  if (isnan(currentTemp))
-  {
-    Serial.println("Thermocouple fault(s) detected!");
-    uint8_t e = thermocouple.readError();
-    if (e & MAX31855_FAULT_OPEN)
-      Serial.println("FAULT: Thermocouple is open - no connections.");
-    if (e & MAX31855_FAULT_SHORT_GND)
-      Serial.println("FAULT: Thermocouple is short-circuited to GND.");
-    if (e & MAX31855_FAULT_SHORT_VCC)
-      Serial.println("FAULT: Thermocouple is short-circuited to VCC.");
-    // Safety: turn off heater on sensor fault
-    heaterWrite(false);
-    return;
-  }
-
-  // Safety: hard cutoff if above configured maximum
-  if (currentTemp >= MAXPOSSIBLETEMP)
-  {
-    Serial.println("Safety cutoff: temperature exceeded maximum.");
-    heaterWrite(false);
-  }
-
-  // Print the temperature
-  Serial.print("Temperature: ");
-  Serial.print(currentTemp);
-  Serial.println(" °C");
-}
-void reflow(int profile)
-{
-  // Initialize timing
-  if (reflowStepStart == 0)
-  {
-    reflowStepStart = millis();
-  }
-  unsigned long elapsedMs = millis() - reflowStepStart;
-  int elapsedSec = int(elapsedMs / 1000UL);
-
-  // Determine target temperature via interpolation
-  targetTemp = interpolateTargetTemp(profile, elapsedSec);
-
-  // Update SSR control via PID
-  updateHeaterControl(targetTemp);
-
-  // Determine phase for logging/UI
-  ProfilePhase phase = getProfilePhase(profile, elapsedSec);
-  switch (phase)
-  {
-  case PreheatPhase:
-    Serial.println("Preheating");
-    break;
-  case SoakPhase:
-    Serial.println("Soaking");
-    break;
-  case ReflowPhase:
-    Serial.println("Reflowing");
-    break;
-  case CooldownPhase:
-    Serial.println("Cooldown");
-    break;
-  case DonePhase:
-    Serial.println("Done");
-    break;
-  }
-
-  // Finish when past profile end time
-  analyzeProfile(profile);
-  if (elapsedSec >= profileAnalysis[profile].endTime)
-  {
-    heaterWrite(false);
-    heatingStarted = false;
-    reflowing = false;
-    reflowStepStart = 0;
-    ringBuzzer(3, 1, 2);
-  }
-}
-void getHeatingTimeString(String &timeString)
-{
-  static unsigned long startTime = 0; // Static variable to store the start time
-  unsigned long currentTime;
-  unsigned long elapsedTime;
-  unsigned int minutes;
-  unsigned int seconds;
-
-  if (reflowing)
-  {
-    if (startTime == 0)
-    {
-      // If heating becomes true and startTime is 0, set the start time
-      startTime = millis();
-    }
-
-    currentTime = millis();
-    elapsedTime = (currentTime - startTime) / 1000;
-    minutes = elapsedTime / 60;
-    seconds = elapsedTime % 60;
-
-    // Format the time as "min:sec"
-    timeString = String(minutes) + ":" + ((seconds < 10) ? "0" : "") + String(seconds);
   }
   else
   {
-    // If heating is false, reset the start time
-    startTime = 0;
+    Serial.print("HTTP Request failed: ");
+    Serial.println(httpResponseCode);
+  }
+
+  http.end();
+  enableLoopWDT();
+
+  if (availableVersion > currentVersion)
+    updateAvailable = true;
+  if (updateAvailable)
+  {
+    // TODO: call update() once the online update code in it is finished
+    PopupManager::showInfo("A firmware update is available", "Update");
+  }
+}
+
+void update()
+{
+  // Online update from the server: not implemented yet. Call hotplate.stop() before
+  // flashing, and keep the watchdog fed (feedLoopWDT) or paused during the download.
+}
+
+// -------------------- Drawing helpers --------------------
+// Draws a 160x80-era icon at UI_SCALE. Black pixels are the icon background.
+void drawIcon(int x, int y, int width, int height, const uint16_t *image)
+{
+  for (int row = 0; row < height; row++)
+  {
+    for (int col = 0; col < width; col++)
+    {
+      uint16_t color = image[row * width + col];
+      if (color != TFT_BLACK)
+      {
+        canvas.fillRect(x + col * UI_SCALE, y + row * UI_SCALE, UI_SCALE, UI_SCALE, color);
+      }
+    }
+  }
+}
+
+void ensureTempFont()
+{
+  if (!tempFontLoaded)
+  {
+    tempTextSprite.loadFont(Nunito_Bold_Temp);
+    tempFontLoaded = true;
+  }
+}
+
+int tempTextWidth(const String &text)
+{
+  ensureTempFont();
+  return tempTextSprite.textWidth(text) * UI_SCALE;
+}
+
+// Smooth fonts ignore setTextSize, so the text is rendered once and copied at UI_SCALE.
+// The font stays loaded and the sprite is only reallocated when it needs to grow.
+void drawTempText(const String &text, int x, int y)
+{
+  ensureTempFont();
+  int width = tempTextSprite.textWidth(text);
+  int height = tempTextSprite.fontHeight();
+
+  if (width > tempSpriteWidth || height != tempSpriteHeight)
+  {
+    tempTextSprite.deleteSprite();
+    if (tempTextSprite.createSprite(width, height) == nullptr)
+    {
+      tempSpriteWidth = 0;
+      tempSpriteHeight = 0;
+      return;
+    }
+    tempSpriteWidth = width;
+    tempSpriteHeight = height;
+  }
+
+  tempTextSprite.fillSprite(TFT_BLACK);
+  tempTextSprite.setTextColor(TFT_WHITE, TFT_BLACK);
+  tempTextSprite.drawString(text, 0, 0);
+  for (int row = 0; row < height; row++)
+  {
+    for (int col = 0; col < width; col++)
+    {
+      uint16_t color = tempTextSprite.readPixel(col, row);
+      if (color != TFT_BLACK)
+      {
+        canvas.fillRect(x + col * UI_SCALE, y + row * UI_SCALE, UI_SCALE, UI_SCALE, color);
+      }
+    }
+  }
+}
+
+void drawProgressBar(float fraction)
+{
+  const int x = uiX(5);
+  const int y = uiY(60);
+  const int width = uiX(150);
+  const int height = uiX(10);
+  int filled = int(constrain(fraction, 0.0f, 1.0f) * width);
+
+  canvas.fillSmoothRoundRect(x, y, width, height, height / 2, 0x320A, TFT_BLACK);
+  if (filled >= height) // Narrower than the rounded ends can be drawn
+  {
+    canvas.fillSmoothRoundRect(x, y, filled, height, height / 2, 0xFC87, TFT_BLACK);
+  }
+}
+
+// Status line between the temperatures and the progress bar.
+// A fault wins over a status message, which wins over the screen's own text.
+void drawStatusLine(const String &normalText, uint16_t normalColor)
+{
+  canvas.setFreeFont();
+  canvas.setTextSize(UI_SCALE);
+  if (hotplate.fault() != HeaterFault::None)
+  {
+    canvas.setTextColor(TFT_RED);
+    canvas.drawString(hotplate.faultText(), uiX(6), uiY(48));
+  }
+  else if (statusMessage.length() > 0 && (long)(statusUntilMs - millis()) > 0)
+  {
+    canvas.setTextColor(TFT_YELLOW);
+    canvas.drawString(statusMessage, uiX(6), uiY(48));
+  }
+  else
+  {
+    canvas.setTextColor(normalColor);
+    canvas.drawString(normalText, uiX(6), uiY(48));
+  }
+}
+
+// Autotune shows on every screen. Otherwise shown on every screen except
+// Reflow/Heat, which display the temperature themselves.
+void drawHotBadge()
+{
+  String text;
+  String tempText = String(lroundf(hotplate.temp())) + "C";
+  if (hotplate.mode() == RunMode::Autotune)
+  {
+    if (currentScreen == &calibrationScreen)
+      return; // The wizard shows its own progress
+    text = "TUNE " + tempText;
+  }
+  else
+  {
+    if (currentScreen == &reflowScreen || currentScreen == &heatScreen)
+      return;
+    bool hot = hotplate.tempValid() && hotplate.temp() >= HOT_WARNING_TEMP;
+    if (hotplate.fault() != HeaterFault::None)
+      text = hotplate.faultText();
+    else if (hot)
+      text = "HOT " + tempText;
+    else
+      return;
+  }
+
+  // Same 20 px Nunito as the rest of the large UI, left of the menu scrollbar
+  canvas.setFreeFont(&Nunito_Body_M);
+  canvas.setTextSize(1);
+  canvas.setTextDatum(TL_DATUM);
+  int w = canvas.textWidth(text) + 14;
+  int h = 26;
+  int x = menu.getTftWidth() - w - 14;
+  int y = 4;
+  canvas.fillSmoothRoundRect(x, y, w, h, 8, TFT_RED, TFT_BLACK);
+  canvas.setTextColor(TFT_WHITE);
+  canvas.drawString(text, x + 7, y + 4);
+}
+
+void drawReflowProfile(int mode)
+{
+  const ReflowProfile &profile = hotplate.profile(mode);
+
+  // Constants for graph layout
+  const int screenWidth = menu.getTftWidth();
+  const int screenHeight = menu.getTftHeight();
+  const int marginLeft = 12;
+  const int marginTop = 20;
+  const int marginBottom = 20;
+  const int graphWidth = screenWidth - 2 * marginLeft;
+  const int graphHeight = screenHeight - marginTop - marginBottom;
+  const int axisY = marginTop + graphHeight;
+
+  // Find the max time and temperature values
+  int maxTime = 0;
+  int maxTemp = 0;
+  for (int i = 0; i < HOTPLATE_PROFILE_STEPS; i++)
+  {
+    maxTime = max(maxTime, profile.steps[i][0]);
+    maxTemp = max(maxTemp, profile.steps[i][1]);
+  }
+
+  float timeScale = static_cast<float>(graphWidth) / maxTime;
+  float tempScale = static_cast<float>(graphHeight) / maxTemp;
+
+  // Draw axes
+  canvas.drawLine(0, axisY, screenWidth, axisY, TFT_WHITE);
+
+  // Draw temperature profile
+  for (int i = 0; i < HOTPLATE_PROFILE_STEPS - 1; i++)
+  {
+    int x1 = marginLeft + static_cast<int>(profile.steps[i][0] * timeScale);
+    int y1 = marginTop + graphHeight - static_cast<int>(profile.steps[i][1] * tempScale);
+    int x2 = marginLeft + static_cast<int>(profile.steps[i + 1][0] * timeScale);
+    int y2 = marginTop + graphHeight - static_cast<int>(profile.steps[i + 1][1] * tempScale);
+    canvas.drawLine(x1, y1, x2, y2, TFT_GREEN);
+  }
+
+  // Display temperature values and time labels
+  for (int i = 0; i < HOTPLATE_PROFILE_STEPS; i++)
+  {
+    int x = marginLeft + static_cast<int>(profile.steps[i][0] * timeScale);
+    int y = marginTop + graphHeight - static_cast<int>(profile.steps[i][1] * tempScale);
+
+    canvas.drawCircle(x, y, 2, TFT_RED);
+    canvas.setCursor(x - 10, y - 8);
+    canvas.setFreeFont(&TomThumb);
+    canvas.setTextSize(UI_SCALE);
+    canvas.setTextColor(TFT_RED);
+    canvas.print(profile.steps[i][1]);
+
+    // Display time labels at intervals of 30 seconds
+    if (i == 0 || (profile.steps[i][0] - profile.steps[i - 1][0]) >= 30)
+    {
+      canvas.drawLine(x, axisY, x, axisY + 4, TFT_WHITE);
+      String timeLabel = String(profile.steps[i][0]);
+      int labelWidth = canvas.textWidth(timeLabel);
+      canvas.setCursor(constrain(x - labelWidth / 2, 0, screenWidth - labelWidth), screenHeight - 3);
+      canvas.setTextColor(TFT_WHITE);
+      canvas.print(timeLabel);
+    }
+  }
+}
+
+void getHeatingTimeString(String &timeString)
+{
+  if (hotplate.mode() == RunMode::Heat || hotplate.mode() == RunMode::Reflow)
+    timeString = HotplateCore::formatClock(hotplate.runElapsedSec());
+  else
     timeString = "0:00";
-  }
 }
-void setNeopixelColor(int red, int green, int blue)
+
+// -------------------- Buttons --------------------
+// True on the release of a short Select press. A long press is the library's "back".
+// After a screen change it waits for the button to be released once, so the press
+// that opened the screen can't also start a run.
+bool selectShortPress()
 {
-  for (int led = 0; led < NUM_LEDS; led++)
+  static Screen *armedScreen = nullptr;
+  static bool armed = false;
+  static bool down = false;
+  static unsigned long pressStart = 0;
+
+  if (currentScreen != armedScreen)
   {
-    leds[led] = CRGB(red, green, blue);
-    FastLED.show();
+    armedScreen = currentScreen;
+    armed = false;
+    down = false;
   }
-}
-void setLedsFromTemp()
-{
-  // Échelle de couleur en fonction de la température
-  int blue = constrain(map(currentTemp, 0, 300, 255, 0), 0, 255);
-  int red = 255 - blue;
-  int green = 0;
 
-  setNeopixelColor(red, green, blue);
-}
-void ringBuzzer(int time, int delay1, int delay2)
-{ // Time = # of time to ring the buzzer; Delay1 = in seconds for how long the buzzer is ringing; Delay2 = in seconds for how long the delay between the rings of the buzzer (0 if buzzer is set to ring only one time)
-  delay1 = delay1 * 1000;
-  delay2 = delay2 * 1000;
-  if (time == 1)
+  bool pressed = digitalRead(menu.SelectButton()) == HIGH;
+  if (!armed)
   {
-    delay2 = 0;
+    if (!pressed)
+      armed = true;
+    return false;
   }
-  for (int i = 0; i < time; i++)
-  { // TODO : Modify so that it uses Non-Blocking methods (Millis)
-    digitalWrite(buzzer_pin, HIGH);
-    delay(delay1);
-    digitalWrite(buzzer_pin, LOW);
-    delay(delay2);
+  if (pressed && !down)
+  {
+    down = true;
+    pressStart = millis();
   }
+  else if (!pressed && down)
+  {
+    down = false;
+    return millis() - pressStart < 250;
+  }
+  return false;
 }
 
-// -------------------- Heater control helpers (SSR time-proportional) --------------------
-void heaterWrite(bool on)
+// Single press steps `value` by delta; holding repeats it every 100 ms
+void handleStepButton(int pin, HeatButton &button, int &value, int delta, int minValue, int maxValue)
 {
-  digitalWrite(heatingElementPin, on ? HIGH : LOW);
-  heating = on;
-}
-
-void resetPid()
-{
-  pidIntegral = 0.0;
-  pidLastError = 0.0;
-  pidLastTime = millis();
-  pidWindowStart = millis();
-}
-
-void updateHeaterControl(float targetCelsius)
-{
-  // Call this frequently (e.g., every loop) after currentTemp is updated
+  bool isPressed = (digitalRead(pin) == HIGH);
   unsigned long now = millis();
-  if (pidLastTime == 0)
-    pidLastTime = now;
-  double dt = (now - pidLastTime) / 1000.0; // seconds
-  pidLastTime = now;
 
-  // Compute PID
-  double error = targetCelsius - currentTemp;
-  pidIntegral += error * dt;
-  // Anti-windup clamp
-  pidIntegral = constrain(pidIntegral, -500.0, 500.0);
-  double derivative = (error - pidLastError) / max(dt, 1e-3);
-  pidLastError = error;
-
-  double output = Kp * error + Ki * pidIntegral + Kd * derivative; // Arbitrary units
-  // Map output to 0..1 duty
-  double duty = constrain(output / 300.0, 0.0, 1.0); // Scale factor chosen for typical deltas
-
-  // Time-proportional window
-  if (now - pidWindowStart >= pidWindowSizeMs)
+  if (isPressed && !button.wasPressed)
   {
-    pidWindowStart += pidWindowSizeMs;
+    button.pressStart = now;
+    button.lastRepeat = now;
+    button.wasPressed = true;
   }
-  unsigned long onTime = (unsigned long)(duty * pidWindowSizeMs);
-  unsigned long elapsedInWindow = now - pidWindowStart;
-  bool on = elapsedInWindow < onTime;
-  heaterWrite(on);
+  else if (isPressed && (now - button.pressStart >= 600))
+  {
+    button.longPressActive = true;
+    if (now - button.lastRepeat >= 100)
+    {
+      button.lastRepeat = now;
+      value = constrain(value + delta, minValue, maxValue);
+    }
+  }
+  else if (!isPressed && button.wasPressed)
+  {
+    if (!button.longPressActive)
+      value = constrain(value + delta, minValue, maxValue);
+    button.wasPressed = false;
+    button.longPressActive = false;
+  }
 }
 
-void resetReflowState()
+bool anyButtonPressed()
 {
-  reflowStep = 0; // retained for compatibility but unused for phase now
-  reflowStepStart = millis();
+  return digitalRead(menu.UpButton()) == HIGH || digitalRead(menu.DownButton()) == HIGH ||
+         digitalRead(menu.SelectButton()) == HIGH;
 }
 
-void checkHotplateWear()
-{
-  // Variables initiales
-  float initialHeatingTime = 100.0;    // Temps initial en secondes
-  float initialMaxTemperature = 300.0; // Température maximale initiale en °C
-
-  // Variables actuelles
-  float currentHeatingTime = 120.0;    // Temps actuel en secondes
-  float currentMaxTemperature = 270.0; // Température maximale actuelle en °C
-
-  // Pondération des facteurs
-  float heatingTimeWeight = 0.3;    // Poids du temps de chauffe (30 %)
-  float maxTemperatureWeight = 0.7; // Poids de la température max (70 %)
-
-  // Calcul des variations
-  float heatingTimeIncreasePercentage = ((currentHeatingTime - initialHeatingTime) / initialHeatingTime) * 100;
-  float maxTemperatureDecreasePercentage = ((initialMaxTemperature - currentMaxTemperature) / initialMaxTemperature) * 100;
-
-  // Calcul de l'usure globale
-  float wearPercentage = (heatingTimeIncreasePercentage * heatingTimeWeight) + (maxTemperatureDecreasePercentage * maxTemperatureWeight);
-
-  // Affichage des résultats
-  Serial.print("Augmentation du temps de chauffe : ");
-  Serial.print(heatingTimeIncreasePercentage);
-  Serial.println("%");
-
-  Serial.print("Diminution de la température maximale : ");
-  Serial.print(maxTemperatureDecreasePercentage);
-  Serial.println("%");
-
-  Serial.print("Usure globale estimée : ");
-  Serial.print(wearPercentage);
-  Serial.println("%");
-}
 void addProfileMenuItems()
 {
-  static bool itemsAdded = false; // Static variable to ensure items are added only once
+  static bool itemsAdded = false; // Items are added only once
 
   if (!itemsAdded)
   {
-    for (int i = 0; i < reflowProfileCount; i++)
-    {
-      // Adding a menu item for each profile, passing a reference to the corresponding screen
-      profilesMenu.addItem(profiles[i].name, &profilesScreen);
-    }
-
-    itemsAdded = true; // Set the flag to true after items are added
+    for (int i = 0; i < hotplate.profileCount(); i++)
+      profilesMenu.addItem(hotplate.profile(i).name, &profilesScreen);
+    itemsAdded = true;
   }
 
   menu.redirectToScreen(&profilesMenu);
 }
 
+// -------------------- Calibration screen (autotune wizard) --------------------
+// Laid out directly in 320x172 pixels: titles in the 24 px bold menu font, text in 20 px.
+// Each page fits 4 lines of text between the title and the button hint at the bottom.
+// Pages: Intro -> Before starting -> Test temperature -> Running -> Result.
+const int CAL_X = 10;
+const int CAL_BODY_Y = 38; // First text line, below the title
+const int CAL_LINE_H = 24;
+const uint16_t CAL_TITLE_COLOR = 0xfa60;
+const uint16_t CAL_HINT_COLOR = 0x8410;
+const uint16_t CAL_GOOD_COLOR = 0x4EF0;
+const uint16_t CAL_INFO_COLOR = 0x653F;
+
+void calTitle(const String &text, uint16_t color)
+{
+  canvas.setFreeFont(&Nunito_Menu_L_Bold);
+  canvas.setTextSize(1);
+  canvas.setTextDatum(TL_DATUM);
+  canvas.setTextColor(color);
+  canvas.drawString(text, CAL_X, 4);
+}
+
+// Draws word-wrapped text from y; returns the y below the last line
+int calText(const String &text, int y, uint16_t color)
+{
+  canvas.setFreeFont(&Nunito_Body_M);
+  canvas.setTextSize(1);
+  canvas.setTextDatum(TL_DATUM);
+  canvas.setTextColor(color);
+  const int maxWidth = menu.getTftWidth() - 2 * CAL_X;
+
+  String line;
+  unsigned int i = 0;
+  while (i <= text.length())
+  {
+    int space = text.indexOf(' ', i);
+    if (space < 0)
+      space = text.length();
+    String word = text.substring(i, space);
+    String trial = line;
+    if (trial.length() > 0)
+      trial += " ";
+    trial += word;
+    if (line.length() > 0 && canvas.textWidth(trial) > maxWidth)
+    {
+      canvas.drawString(line, CAL_X, y);
+      y += CAL_LINE_H;
+      line = word;
+    }
+    else
+    {
+      line = trial;
+    }
+    i = space + 1;
+  }
+  if (line.length() > 0)
+  {
+    canvas.drawString(line, CAL_X, y);
+    y += CAL_LINE_H;
+  }
+  return y;
+}
+
+// Button help on the bottom line
+void calHint(const String &text)
+{
+  calText(text, menu.getTftHeight() - CAL_LINE_H, CAL_HINT_COLOR);
+}
+
+void drawCalIntro()
+{
+  calTitle("PID Autotune", CAL_TITLE_COLOR);
+  int y = calText("Learns how your plate heats so it can hold temperatures precisely. Results are saved.", CAL_BODY_Y, TFT_WHITE);
+  calText("Takes about " + HotplateCore::formatMinutes(hotplate.autotuneEstimateSec(calSetpoint, hotplate.temp())) + ".", y + 6, CAL_INFO_COLOR);
+  calHint("OK: next     Hold OK: exit");
+}
+
+void drawCalPrep()
+{
+  calTitle("Before starting", CAL_TITLE_COLOR);
+  int y = CAL_BODY_Y;
+  y = calText("- Nothing on the plate", y, TFT_WHITE);
+  y = calText("- Thermocouple clamped on", y, TFT_WHITE);
+
+  // Green: cool enough to also measure the heat-up rate. Yellow: can run. Red: too warm.
+  float t = hotplate.temp();
+  uint16_t tempColor = TFT_RED;
+  if (t <= calSetpoint - 55)
+    tempColor = CAL_GOOD_COLOR;
+  else if (t <= calSetpoint - 10)
+    tempColor = TFT_YELLOW;
+  y = calText("- Plate cool: now " + String(lroundf(t)) + " C", y, tempColor);
+  y = calText("- Gets to ~" + String(calSetpoint + 15) + " C: keep clear", y, TFT_WHITE);
+  calHint("OK: next     Hold OK: exit");
+}
+
+void drawCalChoose()
+{
+  calTitle("Test temperature", CAL_TITLE_COLOR);
+
+  // Setpoint, centered
+  String value = "< " + String(calSetpoint) + " C >";
+  canvas.setFreeFont(&Nunito_Menu_L_Bold);
+  canvas.setTextSize(1);
+  canvas.setTextDatum(TL_DATUM);
+  canvas.setTextColor(TFT_WHITE);
+  canvas.drawString(value, (menu.getTftWidth() - canvas.textWidth(value)) / 2, CAL_BODY_Y);
+
+  float t = hotplate.temp();
+  int y = CAL_BODY_Y + 34;
+  y = calText("Estimated time: ~" + HotplateCore::formatMinutes(hotplate.autotuneEstimateSec(calSetpoint, t)), y, CAL_INFO_COLOR);
+
+  HeaterFault fault = hotplate.fault();
+  if (calError.length() > 0 && (long)(calErrorUntilMs - millis()) > 0)
+    calText(calError, y, TFT_RED);
+  else if (fault != HeaterFault::None && fault != HeaterFault::NoRise)
+    calText("Fault: " + String(hotplate.faultText()), y, TFT_RED);
+  else if (!hotplate.tempValid())
+    calText("No temperature reading", y, TFT_RED);
+  else if (t > calSetpoint - 10)
+    calText("Plate too warm (" + String(lroundf(t)) + " C), wait below " + String(calSetpoint - 10) + " C", y, TFT_RED);
+  else if (t > calSetpoint - 55)
+    calText("Warm plate: heat-up speed won't be measured", y, TFT_YELLOW);
+  else
+    calText("Pick a value near where you reflow.", y, TFT_WHITE);
+
+  calHint("Up/Down: change     OK: start");
+}
+
+void drawCalRunning(const AutotuneStatus &at)
+{
+  calTitle("Autotuning at " + String(at.setpoint) + " C", CAL_TITLE_COLOR);
+
+  String stage;
+  if (at.stage == AutotuneStage::HeatUp)
+    stage = "Heating up at full power";
+  else if (at.cycle < 0)
+    stage = "Cooling from the overshoot";
+  else
+  {
+    stage = "Cycle " + String(at.cycle + 1) + " of " + String(at.totalCycles);
+    if (at.cycle < at.warmupCycles)
+      stage += " (warm-up)";
+  }
+
+  int y = CAL_BODY_Y;
+  y = calText(stage, y, TFT_WHITE);
+  y = calText("Plate " + String(hotplate.temp(), 1) + " C    Heater " + (at.heaterOn ? "ON" : "off"), y,
+              at.heaterOn ? 0xFC87 : TFT_WHITE);
+  y = calText("Elapsed " + HotplateCore::formatClock(at.elapsedSec) + "    Left ~" + HotplateCore::formatMinutes(at.remainingSec),
+              y, CAL_INFO_COLOR);
+
+  unsigned long total = at.elapsedSec + at.remainingSec;
+  drawProgressBar(total > 0 ? float(at.elapsedSec) / float(total) : 0.0f);
+  calHint("Any button: abort");
+}
+
+void drawCalResult(const AutotuneStatus &at)
+{
+  int y = CAL_BODY_Y;
+  if (at.result == AutotuneResult::Done)
+  {
+    calTitle("Autotune done", CAL_GOOD_COLOR);
+    y = calText("New settings saved:", y, TFT_WHITE);
+    y = calText("Kp " + String(hotplate.kp(), 1) + "   Ki " + String(hotplate.ki(), 3) + "   Kd " + String(hotplate.kd(), 0), y, CAL_INFO_COLOR);
+    y = calText("Holds " + String(at.setpoint) + " C at " + String(at.holdDutyAtSetpoint * 100, 0) + "% power", y, CAL_INFO_COLOR);
+    if (at.rateMeasured)
+      y = calText("Heats " + String(at.heatRateCPerS * 60, 0) + " C/min at full power", y, CAL_INFO_COLOR);
+    calHint("OK: done");
+  }
+  else
+  {
+    if (at.result == AutotuneResult::Aborted)
+      calTitle("Autotune stopped", TFT_YELLOW);
+    else
+      calTitle("Autotune failed", TFT_RED);
+    if (at.resultText.length() > 0)
+      y = calText(at.resultText, y, TFT_WHITE);
+    y = calText("Settings unchanged.", y, CAL_HINT_COLOR);
+    calHint("OK: back");
+  }
+}
+
+void calibrationDraw()
+{
+  AutotuneStatus at = hotplate.autotuneStatus();
+  if (at.running)
+    calPage = CalRunning;
+  else if (calPage == CalRunning)
+    calPage = CalResult; // Finished, failed or aborted
+
+  // Always called so it keeps track of the button; the press that aborted
+  // an autotune mustn't also skip past the result
+  bool ok = selectShortPress() && !recentlyAborted();
+
+  switch (calPage)
+  {
+  case CalIntro:
+    if (ok)
+      calPage = CalPrep;
+    drawCalIntro();
+    break;
+  case CalPrep:
+    if (ok)
+      calPage = CalChoose;
+    drawCalPrep();
+    break;
+  case CalChoose:
+    handleStepButton(menu.UpButton(), calUpButton, calSetpoint, 10, HotplateCore::AUTOTUNE_MIN_SETPOINT, HotplateCore::AUTOTUNE_MAX_SETPOINT);
+    handleStepButton(menu.DownButton(), calDownButton, calSetpoint, -10, HotplateCore::AUTOTUNE_MIN_SETPOINT, HotplateCore::AUTOTUNE_MAX_SETPOINT);
+    if (ok)
+    {
+      String error;
+      if (hotplate.startAutotune(calSetpoint, &error))
+      {
+        calPage = CalRunning;
+        if (prefsOk)
+          prefs.putInt("at_sp", calSetpoint);
+      }
+      else
+      {
+        calError = error;
+        calErrorUntilMs = millis() + 4000;
+        hotplate.beep(1, 100, 0);
+      }
+    }
+    drawCalChoose();
+    break;
+  case CalRunning:
+    drawCalRunning(at);
+    break;
+  case CalResult:
+    if (ok)
+      calPage = CalIntro;
+    drawCalResult(at);
+    break;
+  }
+}
+
+// -------------------- Screens --------------------
 void setupScreens()
 {
   reflowScreen.customDraw = []()
   {
-    Serial.print("currentTemp:");
-    Serial.print(currentTemp);
-    Serial.print(",");
-    Serial.print("targetTemp:");
-    Serial.println(targetTemp);
-    setLedsFromTemp();
-    unsigned long currentMillis = millis();
-
-    if (currentMillis - previousMillisTemperature >= temperatureInterval)
-    {
-      checkTemperature();
-      previousMillisTemperature = currentMillis;
-    }
+    bool reflowing = hotplate.mode() == RunMode::Reflow;
 
     if (!reflowing && (digitalRead(menu.UpButton()) == HIGH) && (up_button_clicked == 0))
     {
       // Change reflow profile
       selectedReflowProfile++;
-      if (selectedReflowProfile >= reflowProfileCount)
-      {
-        selectedReflowProfile = 0; // Wrap around to the first profile
-      }
-      up_button_clicked = 1; // Mark button as clicked
+      if (selectedReflowProfile >= hotplate.profileCount())
+        selectedReflowProfile = 0;
+      up_button_clicked = 1;
     }
-
-    // Reset button state (debouncing logic)
     if (digitalRead(menu.UpButton()) == LOW)
-    {
-      up_button_clicked = 0; // Reset button state for the next click
-    }
+      up_button_clicked = 0;
 
-    // Save profile only during reflow
-    if (reflowing && selectedReflowProfile != last_profile)
+    if (selectShortPress() && !recentlyAborted())
     {
-      Serial.print("saving profile");
-      prefs.putInt("last_profile", selectedReflowProfile); // Save when reflowing
-      last_profile = selectedReflowProfile;                // Update in-memory variable to avoid redundant saves
-    }
-
-    static unsigned long select_button_press_time_reflow = 0;
-
-    if (digitalRead(menu.SelectButton()) == HIGH)
-    {
-      if (button_select_clicked_reflow == 0)
+      if (reflowing)
       {
-        select_button_press_time_reflow = millis(); // Start measuring button press time
-        button_select_clicked_reflow = 1;
+        hotplate.stop();
+        setStatus("Stopped", 3000);
       }
-    }
-    else if (digitalRead(menu.SelectButton()) == LOW)
-    {
-      if (button_select_clicked_reflow == 1)
+      else
       {
-        // Only perform action if it was a short press (less than 250ms)
-        if ((millis() - select_button_press_time_reflow) < 250)
+        String error;
+        if (hotplate.startReflow(selectedReflowProfile, &error))
         {
-          heatingStarted = !heatingStarted;
-          reflowing = !reflowing;
-          static bool first = true;
-          if (heatingStarted)
+          if (prefsOk && selectedReflowProfile != last_profile)
           {
-            resetPid();
-            resetReflowState();
-            first = true; // allow re-init inside draw loop code path
-          }
-          else
-          {
-            heaterWrite(false);
-            first = true;
+            prefs.putInt("last_profile", selectedReflowProfile);
+            last_profile = selectedReflowProfile;
           }
         }
-        button_select_clicked_reflow = 0; // Reset the button state
+        else
+        {
+          setStatus(error, 3000);
+        }
       }
+      reflowing = hotplate.mode() == RunMode::Reflow;
     }
 
     String formattedTime;
     getHeatingTimeString(formattedTime);
-    int16_t time_width = canvas.textWidth(formattedTime);
-    canvas.pushImage(tft_width - time_width - 17, 7, 11, 12, Clock); // Distance between text and icon is 15 + 2 (2 for the padding of the text)
-    canvas.setTextColor(0x4EF0);
-    canvas.setTextSize(1);
+    const int tft_width = menu.getTftWidth();
     canvas.setFreeFont();
-    canvas.drawString(formattedTime, tft_width - time_width - 2, 9); // The 2 is for padding
-    String heatTempStr = String(targetTemp) + " C";
+    canvas.setTextSize(UI_SCALE);
+    int16_t time_width = canvas.textWidth(formattedTime);
+    int x_time = tft_width - time_width - uiX(2);
+    drawIcon(x_time - uiX(15), uiY(7), 11, 12, Clock);
+    canvas.setTextColor(0x4EF0);
+    canvas.drawString(formattedTime, x_time, uiY(9));
+
+    // Running: the profile's current target. Idle: the profile's peak.
+    int shownTarget = reflowing ? hotplate.reflowTarget() : hotplate.profilePeakTemp(selectedReflowProfile);
+    String heatTempStr = String(shownTarget) + " C";
     int16_t target_temp_width = canvas.textWidth(heatTempStr);
-    // Calculate x position dynamically
-    int x_target_temp = tft_width - target_temp_width - 2;
-    // Draw target temperature circle and rectangle
-    canvas.pushImage(x_target_temp - 10 - 5, 32, 12, 12, Target);
-
+    int x_target_temp = tft_width - target_temp_width - uiX(2);
+    drawIcon(x_target_temp - uiX(15), uiY(32), 12, 12, Target);
     canvas.setTextColor(0xFFFF);
-    canvas.drawString(heatTempStr, x_target_temp, 34);
-    String currentTempStr = String(currentTemp);
+    canvas.drawString(heatTempStr, x_target_temp, uiY(34));
 
-    canvas.setTextSize(2);
-    int16_t current_temp_width = canvas.textWidth(currentTempStr);
-
-    canvas.drawString(currentTempStr, 24, 30);
-    canvas.pushImage(24 + current_temp_width + 2, 30, 20, 15, c_icon);
+    String currentTempStr = String(lroundf(hotplate.temp()));
+    drawTempText(currentTempStr, UI_TEMP_X, uiY(30));
+    drawIcon(UI_TEMP_X + tempTextWidth(currentTempStr) + uiX(2), uiY(30), 20, 15, c_icon);
     canvas.setTextColor(0x653F);
-    canvas.setTextSize(1);
-    // menu.scrollTextHorizontal(22, 9, profiles[selectedReflowProfile].name, TFT_WHITE, TFT_BLACK, 1, 50, 100); // Does not work correctly du to the library
-    canvas.drawString(profiles[selectedReflowProfile].name, 22, 9);
-    canvas.pushImage(6, 7, 12, 12, Reflow);
-    canvas.pushImage(8, 32, 9, 11, Fire);
+    canvas.setTextSize(UI_SCALE);
+    canvas.drawString(hotplate.profile(selectedReflowProfile).name, uiX(22), uiY(9));
+    drawIcon(uiX(6), uiY(7), 12, 12, Reflow);
+    drawIcon(uiX(8), uiY(32), 9, 11, Fire);
 
-    // Progress based on elapsed time vs profile end time
-    analyzeProfile(selectedReflowProfile);
-    int endSec = profileAnalysis[selectedReflowProfile].endTime;
-    int elapsedSec = (reflowStepStart == 0) ? 0 : int((millis() - reflowStepStart) / 1000UL);
-    int progressPx = (endSec > 0) ? constrain(int((float)elapsedSec / (float)endSec * 150.0f), 0, 150) : 0;
-    canvas.fillSmoothRoundRect(5, 60, 150, 10, 10 / 2, 0x320A, TFT_BLACK);        // Progress bar background
-    canvas.fillSmoothRoundRect(5, 60, progressPx, 10, 10 / 2, 0xFC87, TFT_BLACK); // Progress bar
+    // Progress through the profile (stays full after a finished run of this profile)
+    drawProgressBar(hotplate.reflowProfile() == selectedReflowProfile ? hotplate.reflowProgress() : 0.0f);
 
-    if (heatingStarted)
-    {
-      // Initialize timing when starting
-      static bool first = true;
-      if (first)
-      {
-        resetPid();
-        first = false;
-      }
-      reflow(selectedReflowProfile);
-
-      // Optional: show current phase text
-      int phaseSec = (reflowStepStart == 0) ? 0 : int((millis() - reflowStepStart) / 1000UL);
-      ProfilePhase phase = getProfilePhase(selectedReflowProfile, phaseSec);
-      const char *phaseText = "";
-      switch (phase)
-      {
-      case PreheatPhase:
-        phaseText = "Preheat";
-        break;
-      case SoakPhase:
-        phaseText = "Soak";
-        break;
-      case ReflowPhase:
-        phaseText = "Reflow";
-        break;
-      case CooldownPhase:
-        phaseText = "Cooldown";
-        break;
-      case DonePhase:
-        phaseText = "Done";
-        break;
-      }
-      canvas.setTextColor(0xFFFF);
-      canvas.setTextSize(1);
-      canvas.drawString(phaseText, 6, 48);
-    }
+    if (reflowing)
+      drawStatusLine(HotplateCore::phaseName(hotplate.phase()), TFT_WHITE);
+    else
+      drawStatusLine("OK: start", 0x8410);
   };
   heatScreen.customDraw = []()
   {
-    setLedsFromTemp();
-    unsigned long currentMillis = millis();
-    if (currentMillis - previousMillisTemperature >= temperatureInterval)
+    handleStepButton(menu.UpButton(), heatUpButton, heatSetpoint, 5, 0, hotplate.maxSetpoint());
+    handleStepButton(menu.DownButton(), heatDownButton, heatSetpoint, -5, 0, hotplate.maxSetpoint());
+    hotplate.setHeatSetpoint(heatSetpoint); // Changes apply while heating
+
+    bool heating = hotplate.mode() == RunMode::Heat;
+    if (selectShortPress() && !recentlyAborted())
     {
-      checkTemperature();
-      previousMillisTemperature = currentMillis;
-    }
-
-    bool buttonIsPressed = (digitalRead(menu.UpButton()) == HIGH);
-
-    // Button just pressed
-    if (buttonIsPressed && !heatButtonWasPressed)
-    {
-      heatButtonPressStartTime = millis();
-      heatButtonWasPressed = true;
-    }
-
-    // Button is being held
-    else if (buttonIsPressed && heatButtonWasPressed)
-    {
-      unsigned long pressDuration = millis() - heatButtonPressStartTime;
-
-      // Long press detected
-      if (pressDuration >= 600)
-      { // Time in ms to trigger long press
-        heatLongPressActive = true;
-
-        // Increase temperature faster during long press
-        if (targetTemp <= MAXPOSSIBLETEMP)
+      if (heating)
+      {
+        hotplate.stop();
+        setStatus("Stopped", 3000);
+      }
+      else
+      {
+        String error;
+        if (hotplate.startHeat(heatSetpoint, &error))
         {
-          targetTemp = min(targetTemp + 5, MAXPOSSIBLETEMP);
-          delay(100); // Delay between increments during long press
+          if (prefsOk)
+            prefs.putInt("heat_setpoint", heatSetpoint);
+        }
+        else
+        {
+          setStatus(error, 3000);
         }
       }
+      heating = hotplate.mode() == RunMode::Heat;
     }
-
-    // Button released
-    else if (!buttonIsPressed && heatButtonWasPressed)
-    {
-      // If it wasn't a long press, handle as single click
-      if (!heatLongPressActive && targetTemp <= MAXPOSSIBLETEMP)
-      {
-        targetTemp = min(targetTemp + 5, MAXPOSSIBLETEMP);
-      }
-
-      // Reset button state
-      heatButtonWasPressed = false;
-      heatLongPressActive = false;
-    }
-    // Update SSR control via PID
-    updateHeaterControl(targetTemp);
 
     String formattedTime;
     getHeatingTimeString(formattedTime);
+    const int tft_width = menu.getTftWidth();
 
-    // Calculate dimensions for time display
-    int16_t time_width = canvas.textWidth(formattedTime);
-    int16_t time_x_pos = tft_width - time_width - 2;
-
-    // Draw time icon and formatted time
-    canvas.pushImage(tft_width - time_width - 17, 7, 11, 12, Clock); // Distance between text and icon is 17 (15 + 2 padding)
-    canvas.setTextColor(0x4EF0);
-    canvas.setTextSize(1);
+    // Time icon and formatted time
     canvas.setFreeFont();
-    canvas.drawString(formattedTime, time_x_pos, 9); // Padding of 2
+    canvas.setTextSize(UI_SCALE);
+    int16_t time_width = canvas.textWidth(formattedTime);
+    int16_t time_x_pos = tft_width - time_width - uiX(2);
+    drawIcon(time_x_pos - uiX(15), uiY(7), 11, 12, Clock);
+    canvas.setTextColor(0x4EF0);
+    canvas.drawString(formattedTime, time_x_pos, uiY(9));
 
-    // Draw target temperature
-    canvas.setTextSize(2);
-    String heatTempStr = String(targetTemp);
-    int16_t target_temp_width = canvas.textWidth(heatTempStr);
-    int16_t x_target_temp = tft_width - target_temp_width - 22; // Dynamic position for target temp
+    // Target temperature
+    String heatTempStr = String(heatSetpoint);
+    int16_t x_target_temp = tft_width - tempTextWidth(heatTempStr) - uiX(22);
+    drawIcon(tft_width - uiX(22), uiY(30), 20, 15, c_icon);
+    drawIcon(x_target_temp - uiX(15), uiY(32), 12, 12, Target);
+    drawTempText(heatTempStr, x_target_temp, uiY(30));
 
-    canvas.pushImage(tft_width - 22, 30, 20, 15, c_icon);     // Icon
-    canvas.pushImage(x_target_temp - 15, 32, 12, 12, Target); // Adjusted for padding
-    canvas.setTextColor(0xFFFF);
-    canvas.drawString(heatTempStr, x_target_temp, 30); // Target temp text
+    // Current temperature
+    float t = hotplate.temp();
+    String currentTempStr = String(lroundf(t));
+    drawTempText(currentTempStr, UI_TEMP_X, uiY(30));
+    drawIcon(UI_TEMP_X + tempTextWidth(currentTempStr) + uiX(2), uiY(30), 20, 15, c_icon);
 
-    // Draw current temperature
-    String currentTempStr = String(currentTemp);
-    int16_t current_temp_width = canvas.textWidth(currentTempStr);
-
-    canvas.drawString(currentTempStr, 24, 30);                         // Current temp text
-    canvas.pushImage(24 + current_temp_width + 2, 30, 20, 15, c_icon); // Current temp icon
-
-    // Draw manual heat text and fire icon
+    // Title and fire icon
     canvas.setTextColor(0x653F);
-    canvas.setTextSize(1);
-    canvas.drawString("Manual Heat", 2, 9);
-    canvas.pushImage(8, 32, 9, 11, Fire);
+    canvas.setTextSize(UI_SCALE);
+    canvas.drawString("Manual Heat", uiX(2), uiY(9));
+    drawIcon(uiX(8), uiY(32), 9, 11, Fire);
 
-    // Calculate and draw progress bar
-    int progress = (targetTemp > 0)
-                       ? static_cast<int>((static_cast<float>(currentTemp) / targetTemp) * 150)
-                       : 0;
+    drawProgressBar((heatSetpoint > 0) ? t / heatSetpoint : 0.0f);
 
-    canvas.fillSmoothRoundRect(5, 60, 150, 10, 10 / 2, 0x320A, TFT_BLACK);      // Background
-    canvas.fillSmoothRoundRect(5, 60, progress, 10, 10 / 2, 0xFC87, TFT_BLACK); // Progress bar
+    if (heating)
+      drawStatusLine(fabs(t - heatSetpoint) <= 3 ? "Holding" : "Heating", TFT_WHITE);
+    else
+      drawStatusLine("OK: start", 0x8410);
   };
   profilesScreen.customDraw = []()
   {
-    Serial.print(profiles[profilesMenu.getIndex()].name);
     canvas.fillScreen(TFT_BLACK);
     drawReflowProfile(profilesMenu.getIndex());
   };
-  // calibrationScreen.customDraw = []() {
-  //   canvas.drawSmoothRoundRect(1, 1, 4, 4, 100, 10, TFT_WHITE, TFT_ORANGE);
-  //   canvas.drawString(menu.getLibraryVersion(), 10, 50);
-  // };
+  calibrationScreen.customDraw = []()
+  {
+    calibrationDraw();
+  };
 }
+
 void setup()
 {
-  // --- Serial initialization ---
+  // Heater off before anything else can run
+  HotplateCore::forceHeaterOff(HEATER_PIN);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+
   Serial.begin(115200);
   delay(1000);
-  Serial.println("\n=== BOOTING OpenHotplate ===");
-  Serial.flush();
+  Serial.println("\n=== BOOTING OpenHotplate (HotplateCore) ===");
 
-  // --- Step 1: Create Settings screen ---
-  Serial.println("[1] Creating SettingsScreen...");
-  SettingsScreen *settingsScreen = new SettingsScreen("Settings");
-  if (!settingsScreen) {
-    Serial.println("ERROR: Failed to allocate SettingsScreen!");
-  } else {
-    settingsScreen->addBooleanSetting("Auto Update", true);
-    settingsScreen->addBooleanSetting("Leds", true);
-    settingsScreen->addBooleanSetting("Wifi", true);
-    Serial.println("OK: SettingsScreen created and populated.");
-  }
-  Serial.flush();
+  // Settings screen
+  settingsScreen = new SettingsScreen("Settings");
+  settingsScreen->addBooleanSetting("Auto Update", true);
+  settingsScreen->addBooleanSetting("Wifi", true);
 
-  // --- Step 2: Build main menu ---
-  Serial.println("[2] Building mainMenu items...");
-  mainMenu.addItem("Reflow", &reflowScreen, nullptr, (const uint16_t *)Menu_icon_1);
-  mainMenu.addItem("Heat", &heatScreen, nullptr, (const uint16_t *)Menu_icon_2);
-  mainMenu.addItem("Profiles", nullptr, addProfileMenuItems, (const uint16_t *)Menu_icon_3);
-  mainMenu.addItem("Settings", settingsScreen, nullptr, (const uint16_t *)Menu_icon_4);
-  Serial.println("OK: mainMenu built.");
-  Serial.flush();
+  // Main menu
+  mainMenu.addItem("Reflow", &reflowScreen, nullptr, (const uint16_t *)Menu_icon_32_1, Menu_icon_32_1_alpha);
+  mainMenu.addItem("Heat", &heatScreen, nullptr, (const uint16_t *)Menu_icon_32_2, Menu_icon_32_2_alpha);
+  mainMenu.addItem("Profiles", nullptr, addProfileMenuItems, (const uint16_t *)Menu_icon_32_3, Menu_icon_32_3_alpha);
+  mainMenu.addItem("Calibrate", &calibrationScreen, nullptr, (const uint16_t *)Menu_icon_32_5, Menu_icon_32_5_alpha);
+  mainMenu.addItem("Settings", settingsScreen, nullptr, (const uint16_t *)Menu_icon_32_4, Menu_icon_32_4_alpha);
 
-  // --- Step 3: Setup screens ---
-  Serial.println("[3] Running setupScreens()...");
   setupScreens();
-  Serial.println("OK: setupScreens done.");
-  Serial.flush();
 
-  // --- Step 4: Configure menu appearance ---
-  Serial.println("[4] Configuring menu visual...");
+  // Menu appearance
   menu.setMenuStyle(1);
   menu.setSelectionBorderColor(0xfa60);
   menu.setSelectionFillColor(0xfa60);
   menu.setScrollbarStyle(1);
   menu.setScrollbar(true);
-  Serial.println("OK: Menu visual config done.");
-  Serial.flush();
-
-  // --- Step 5: Initialize menu system ---
-  Serial.println("[5] menu.begin()...");
-    digitalWrite(13, HIGH); // Device ignores SPI commands
-    digitalWrite(10, LOW); // Device ignores SPI commands
-
+  menu.setMenuFont(&Nunito_Menu_L);         // 24 px: the 16 px fonts look tiny on this display
+  menu.setMenuFontBold(&Nunito_Menu_L_Bold);
+  menu.setMenuScale(2);                      // Selection corners, scrollbar and icon area sized for 320x172
+  menu.setMenuIconSize(32);                  // The 32x32 icons in menu_icons_32.h, drawn as they are
+  menu.setDisplayRotation(1); // Landscape, 320x172. Use 3 if the board mounts it upside down.
+  menu.setButtonsMode("high"); // Buttons switch to 3V3. Must be set before begin(), which configures the pins.
   menu.begin(&mainMenu);
-  Serial.println("OK: menu.begin() complete.");
-  menu.setButtonsMode("high");
-  Serial.println("OK: Buttons mode set.");
-  Serial.flush();
 
-  // --- Step 6: Configure input pins ---
-  Serial.println("[6] Configuring button pins...");
-  pinMode(menu.UpButton(), INPUT_PULLDOWN);
-  pinMode(menu.SelectButton(), INPUT_PULLDOWN);
-  Serial.println("OK: Button pins ready.");
-  Serial.flush();
+  // This sketch's settings. Keep booting without them.
+  prefsOk = prefs.begin("OpenHotplate", false);
+  if (!prefsOk)
+    Serial.println("ERROR: Failed to open preferences! Board settings won't be saved.");
+  if (prefsOk)
+    prefs.remove("buzz_hz"); // Left over from the removed buzzer test, if it was saved
 
-  // --- Step 7: Initialize LEDs ---
-  Serial.println("[7] Initializing LEDs...");
-  FastLED.addLeds<WS2812, led_pin, GRB>(leds, NUM_LEDS);
-  FastLED.setBrightness(200);
-  Serial.println("OK: LEDs initialized.");
-  Serial.flush();
+  // Heater control
+  HotplateConfig cfg;
+  cfg.heaterPin = HEATER_PIN;
+  cfg.heaterDrive = HeaterDrive::SsrWindow;
+  cfg.thermoClk = THERMO_CLK;
+  cfg.thermoCs = THERMO_CS;
+  cfg.thermoDo = THERMO_DO;
+  cfg.buzzerPin = BUZZER_PIN;
+  cfg.buzzerToneHz = BUZZER_TONE_HZ;
+  cfg.maxTemp = 300;
+  cfg.maxSetpoint = 280;
+  cfg.latchFaults = false;
+  hotplate.begin(cfg);
+  hotplate.onEvent(onHotplateEvent);
 
-  // --- Step 8: Configure other I/O ---
-  Serial.println("[8] Configuring other I/O pins...");
-  // pinMode(buzzer_pin, OUTPUT);
-  // digitalWrite(buzzer_pin, LOW);
-  // pinMode(thermistorPin, INPUT);
-  // pinMode(heatingElementPin, OUTPUT);
-  Serial.println("OK: I/O pins configured.");
-  Serial.flush();
-
-  // --- Step 9: Firmware update check ---
-  Serial.println("[9] Checking for firmware updates...");
-  checkForUpdate();
-  Serial.println("OK: Firmware update check done.");
-  Serial.flush();
-
-  // --- Step 10: Preferences initialization ---
-  Serial.println("[10] Opening preferences storage...");
-  if (!prefs.begin("OpenHotplate", false)) {
-    Serial.println("ERROR: Failed to open preferences!");
-    return;
+  // Board settings
+  if (prefsOk)
+  {
+    selectedReflowProfile = constrain(prefs.getInt("last_profile", 0), 0, hotplate.profileCount() - 1);
+    heatSetpoint = constrain(prefs.getInt("heat_setpoint", heatSetpoint), 0, hotplate.maxSetpoint());
+    calSetpoint = constrain(prefs.getInt("at_sp", calSetpoint), HotplateCore::AUTOTUNE_MIN_SETPOINT, HotplateCore::AUTOTUNE_MAX_SETPOINT);
+    ssid1 = prefs.getString("ssid1", "");
+    password1 = prefs.getString("password1", "");
+    ssid2 = prefs.getString("ssid2", "");
+    password2 = prefs.getString("password2", "");
   }
-  Serial.println("OK: Preferences opened.");
-  Serial.flush();
+  last_profile = selectedReflowProfile;
+  hotplate.setHeatSetpoint(heatSetpoint);
 
-  // --- Step 11: Initialize heater + PID ---
-  Serial.println("[11] Initializing heater and PID...");
-  heaterWrite(false);
-  resetPid();
-  Serial.println("OK: Heater off, PID reset.");
-  Serial.flush();
-
-  // --- Step 12: Test thermocouple communication ---
-  digitalWrite(13, HIGH); // Device ignores SPI commands
-
-  Serial.println("[12] Testing MAX31855...");
-  double testTemp = thermocouple.readCelsius();
-  if (isnan(testTemp)) {
-    Serial.println("ERROR: Thermocouple fault(s) detected!");
-    uint8_t e = thermocouple.readError();
-    if (e & MAX31855_FAULT_OPEN)
-      Serial.println("  → FAULT: Thermocouple is open - no connection.");
-    if (e & MAX31855_FAULT_SHORT_GND)
-      Serial.println("  → FAULT: Thermocouple shorted to GND.");
-    if (e & MAX31855_FAULT_SHORT_VCC)
-      Serial.println("  → FAULT: Thermocouple shorted to VCC.");
-  } else {
-    Serial.print("OK: MAX31855 initialized. Test temp = ");
-    Serial.print(testTemp);
-    Serial.println(" °C");
-  }
-  Serial.flush();
-
-  // --- Step 13: Load last profile ---
-  Serial.println("[13] Loading last profile...");
-  selectedReflowProfile = prefs.getInt("last_profile", 0);
-  Serial.print("OK: Last profile index = ");
-  Serial.println(selectedReflowProfile);
-  Serial.flush();
-
-  // --- Setup complete ---
   Serial.println("=== SETUP COMPLETE ===");
-  Serial.flush();
-}
+  printHelp();
 
+  // Resets the chip if loop() ever stalls for more than 5 s
+  hotplate.enableWatchdog();
+}
 
 void loop()
 {
-  menu.loop();     // Handle menu logic
-  checkSerial();   // Check for serial input
-  connectToWiFi(); // Attempt to connect to WiFi if enabled
+  hotplate.update(); // Temperature, safety, heater control, buzzer: first, every loop
+
+  // Leaving the screen that owns a run stops it
+  if (hotplate.mode() == RunMode::Reflow && currentScreen != &reflowScreen)
+  {
+    hotplate.stop();
+    Serial.println("Reflow stopped: left the Reflow screen");
+  }
+  if (hotplate.mode() == RunMode::Heat && currentScreen != &heatScreen)
+  {
+    hotplate.stop();
+    Serial.println("Heat stopped: left the Heat screen");
+  }
+
+  // The calibration wizard starts over each time the screen is opened or left
+  static Screen *lastScreen = nullptr;
+  if (currentScreen != lastScreen)
+  {
+    if (currentScreen == &calibrationScreen || lastScreen == &calibrationScreen)
+      calPage = (hotplate.mode() == RunMode::Autotune) ? CalRunning : CalIntro;
+    lastScreen = currentScreen;
+  }
+
+  // A button press acknowledges: stops the "remove the board" beeps and silences the
+  // fault alarm (except a stuck-on heater). The press still does its normal job too.
+  if ((hotplate.alarmActive() || hotplate.buzzerBusy()) && anyButtonPressed())
+    hotplate.silence();
+
+  // Any button aborts an autotune
+  if (hotplate.mode() == RunMode::Autotune && anyButtonPressed())
+  {
+    hotplate.abortAutotune("Stopped by a button press");
+    autotuneAbortMs = millis();
+  }
+
+  // Same as menu.loop(), with the HOT badge drawn before the frame is pushed
+  if (currentScreen != nullptr && !PopupManager::isActive())
+    currentScreen->handleInput(); // Also draws the screen
+  drawHotBadge();
+  menu.drawCanvasOnTFT();
+
+  checkSerial();
+  connectToWiFi(); // Non-blocking; also checks for updates once connected
+
+  // Arduino IDE uploads over Wi-Fi, only while the heater is idle (the IDE times out otherwise)
+  if (otaStarted && !hotplate.isRunning())
+    ArduinoOTA.handle();
 }
