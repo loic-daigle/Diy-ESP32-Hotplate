@@ -8,7 +8,7 @@
 // Build steps and the full list of libraries are in the README at the repo root.
 //
 // DISPLAY SETUP: TFT_eSPI picks its display config globally, for every sketch.
-// Copy Code/TFT_eSPI_Setup/Setup_HotPlate_ST7789_S3.h into
+// Copy firmware/TFT_eSPI_Setup/Setup_HotPlate_ST7789_S3.h into
 // Documents/Arduino/libraries/TFT_eSPI/User_Setups/, then make
 // TFT_eSPI/User_Setup_Select.h include <User_Setups/Setup_HotPlate_ST7789_S3.h>
 // (ESP32-S3 + ST7789 172x320).
@@ -21,12 +21,8 @@
 #include "font_nunito_menu.h"
 #include "font_nunito_large.h" // 24 px menu / 20 px text, sized for this 320x172 display
 #include "menu_icons_32.h"    // Smooth 32x32 menu icons for this display
-#include <ArduinoJson.h>
 #include <Preferences.h>
 #include <WiFi.h>
-#include <HTTPClient.h>
-#include <HTTPUpdate.h>
-#include <WiFiClientSecure.h>
 #include <ArduinoOTA.h>
 #include <HotplateCore.h>
 
@@ -50,14 +46,8 @@ CustomScreen calibrationScreen;
 
 HotplateCore hotplate;
 
-WiFiClient client;
-HTTPClient http;
 Preferences prefs; // This sketch's own settings (Wi-Fi, last profile...). The library has its own.
 bool prefsOk = false;
-
-const float currentVersion = 1.00;
-float availableVersion;
-bool updateAvailable = false;
 
 // WiFi credentials
 String ssid1, password1, ssid2, password2;
@@ -281,14 +271,6 @@ void connectToWiFi()
         setupOta();
     }
 
-    static bool updateChecked = false;
-    // The HTTP request blocks for a few seconds, so never while heating
-    if (!updateChecked && !hotplate.isRunning())
-    {
-      updateChecked = true;
-      if (settingsScreen->getSettingValue("Auto Update"))
-        checkForUpdate();
-    }
     return;
   }
 
@@ -371,67 +353,6 @@ void setupOta()
   ArduinoOTA.begin();
   otaStarted = true;
   Serial.println("OTA ready: upload from the Arduino IDE to network port '" + String(OTA_HOSTNAME) + "'");
-}
-
-// Blocks for up to a few seconds. Only called while the heater is idle, with the
-// loop watchdog paused so a slow server can't reset the chip.
-void checkForUpdate()
-{
-  if (WiFi.status() != WL_CONNECTED || hotplate.isRunning())
-    return;
-
-  disableLoopWDT();
-  http.setConnectTimeout(4000);
-  http.setTimeout(4000);
-  http.begin("https://theyoungmaker.ddns.net/pages/Hotplate/api/hotplate_version.html");
-
-  int httpResponseCode = http.GET();
-  if (httpResponseCode > 0)
-  {
-    Serial.print("HTTP Response code: ");
-    Serial.println(httpResponseCode);
-
-    String payload = http.getString();
-    Serial.println(payload);
-
-    StaticJsonDocument<48> doc;
-    DeserializationError error = deserializeJson(doc, payload);
-    if (error)
-    {
-      Serial.print("deserializeJson() failed: ");
-      Serial.println(error.c_str());
-    }
-    else
-    {
-      availableVersion = doc["version"].as<float>();
-      Serial.print("Current Version: ");
-      Serial.println(currentVersion);
-      Serial.print("Available Version: ");
-      Serial.println(availableVersion);
-    }
-  }
-  else
-  {
-    Serial.print("HTTP Request failed: ");
-    Serial.println(httpResponseCode);
-  }
-
-  http.end();
-  enableLoopWDT();
-
-  if (availableVersion > currentVersion)
-    updateAvailable = true;
-  if (updateAvailable)
-  {
-    // TODO: call update() once the online update code in it is finished
-    PopupManager::showInfo("A firmware update is available", "Update");
-  }
-}
-
-void update()
-{
-  // Online update from the server: not implemented yet. Call hotplate.stop() before
-  // flashing, and keep the watchdog fed (feedLoopWDT) or paused during the download.
 }
 
 // -------------------- Drawing helpers --------------------
@@ -1152,7 +1073,6 @@ void setup()
 
   // Settings screen
   settingsScreen = new SettingsScreen("Settings");
-  settingsScreen->addBooleanSetting("Auto Update", true);
   settingsScreen->addBooleanSetting("Wifi", true);
 
   // Main menu

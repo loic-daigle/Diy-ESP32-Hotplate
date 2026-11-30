@@ -1,0 +1,35 @@
+# Build output
+.pio/
+build/
+out/
+dist/
+.vite/
+node_modules/
+managed_components/
+__pycache__/
+*.log
+
+# Secrets — keep WiFi passwords / API keys in this file, never commit it
+secrets.h
+.env
+.env.*
+!.env.example
+# Keys and keystores (Android signing, certificates, SSH)
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+*.ppk
+
+# Benchtop project and release info (local only)
+project.yaml
+**/[Rr]eleases/*/release.yaml
+
+# Backups and OS files
+*.bak
+*~
+Thumbs.db
+desktop.ini
+.DS_Store
