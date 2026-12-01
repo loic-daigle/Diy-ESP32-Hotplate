@@ -6,7 +6,7 @@ An ESP32-S3 controller for a cheap generic ~$50 hotplate from Amazon (Soiiw 350 
 
 ## Sponsors
 
-- The PCBs were made by [JLCPCB](https://jlcpcb.com/fr/?from=WLCWEUFHUNST).
+- The PCBs were sponsored by the [EasyEDA Spark](https://oshwlab.com/loicdaigle31/diy-modified-hot-plate) program. The project is also on OSHWLab, where you can open the schematics and PCBs in the EasyEDA editor.
 - The powder-coated sheet-metal enclosure was made by [Justway](https://justway.com/g/CLI9VI).
 
 ## Folder layout
