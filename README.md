@@ -2,6 +2,10 @@
 
 An ESP32-S3 controller for a cheap generic ~$50 hotplate from Amazon (Soiiw 350 W, 100 × 100 mm, 110 V). It keeps the stock heating plate and thermocouple, and adds a 1.47" color screen, 3 buttons, reflow profiles, PID with autotune and Wi-Fi updates. Two custom boards: a control PCB and a power PCB.
 
+![DIY Modified Reflow Hot Plate](docs/images/cover.jpg)
+
+*Photo: composite of real shots of this hotplate (screen and board shot separately).*
+
 ![PCB preview (control + power boards)](https://github.com/user-attachments/assets/a2db4533-79bb-41f7-a2c2-90eab3b6dba0)
 
 ## Sponsors
